@@ -1615,7 +1615,7 @@ export interface Store {
   markDeliverySendUnknown(input: { accountId: string; orderNo: string; executionKey: string; stepKey: string }): Promise<void>;
   quarantineCouponReservation(input: { adminId: string; executionKey: string; reason: string }): Promise<boolean>;
   getAutomationExecution(executionKey: string): Promise<AutomationExecutionLedgerRecord | undefined>;
-  claimAutomationExecution(input: { executionKey: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean }): Promise<{ claimed: boolean; record: AutomationExecutionLedgerRecord }>;
+  claimAutomationExecution(input: { executionKey: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean }): Promise<{ claimed: boolean; record: AutomationExecutionLedgerRecord }>;
   renewAutomationExecution(input: { executionKey: string; ownerToken: string; leaseUntil: string }): Promise<boolean>;
   completeAutomationExecution(input: { executionKey: string; ownerToken: string; result: unknown; retryable: boolean }): Promise<void>;
   cleanupExpiredCouponReservations(): Promise<number>;

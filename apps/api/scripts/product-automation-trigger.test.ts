@@ -322,3 +322,430 @@ test('external order upsert links an existing buyer-item conversation when Xiany
   const second = await store.upsertExternalOrder({ adminId: admin.id, accountId: account.id, syncedAt: '2026-09-22T00:00:02.000Z', item: { ...item, paymentStatus: 'paid', conversationId: undefined } });
   assert.equal(second.order.conversationId, conversation.id);
 });
+
+test('retryPaidAutoDelivery checks authoritative order state and re-runs automation for failed orders', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id], maxAttempts: 1, retryBackoffSeconds: 3600 };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'retry-cfg', traceId: 'retry-cfg' });
+
+  const failedOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-order-1',
+        orderNo: 'RETRY-ORDER-1',
+        accountId: account.id,
+        productId: product.id,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        deliveryFailReason: 'coupon_delivery_item_unavailable',
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const executionKey = `paid_auto_delivery:${account.id}:${failedOrder.orderNo}`;
+  await store.claimAutomationExecution({ executionKey, fingerprint: 'stale-fingerprint', ownerToken: 'owner-1', leaseUntil: '2099-01-01T00:00:00.000Z' });
+  await store.completeAutomationExecution({
+    executionKey,
+    ownerToken: 'owner-1',
+    result: { status: 'manual_review', executionKey, reason: 'coupon_delivery_item_unavailable' },
+    retryable: false,
+  });
+
+  const { PersistentAutomationExecutionLedger } = await import('../src/product-automation.js');
+  const port = new ReadyPort();
+  port.readOrderResult = { ...failedOrder, deliveryStatus: 'pending', orderStatus: 'open', paymentStatus: 'paid', afterSalesStatus: 'none' };
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    new AutomationWorkflowService(port, new PersistentAutomationExecutionLedger(store)),
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const retried = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: failedOrder.orderNo,
+    requestId: 'retry-req-1',
+    traceId: 'retry-trace-1',
+  });
+
+  assert.equal(retried.outcome, 'succeeded');
+  assert.equal(retried.status, 'succeeded');
+  assert.equal(retried.order?.deliveryStatus, 'delivered');
+  assert.equal(retried.order?.deliveryFailReason, undefined);
+  assert.deepEqual(port.calls, ['read-order', 'reserve:delivery', 'send:delivery', 'commit', 'confirm']);
+});
+
+test('retryPaidAutoDelivery never re-delivers when remote or local order is already delivered', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id] };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'already-cfg', traceId: 'already-cfg' });
+
+  const staleFailedOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-already-1',
+        orderNo: 'RETRY-ALREADY-1',
+        accountId: account.id,
+        productId: product.id,
+        paymentStatus: 'paid',
+        orderStatus: 'failed',
+        deliveryStatus: 'failed',
+        deliveryFailReason: 'shipment_confirmation_unknown',
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const port = new ReadyPort();
+  port.readOrderResult = { ...staleFailedOrder, orderStatus: 'open', deliveryStatus: 'delivered' };
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    new AutomationWorkflowService(port),
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const first = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: staleFailedOrder.orderNo,
+    requestId: 'retry-already-req-1',
+    traceId: 'retry-already-trace-1',
+  });
+  assert.equal(first.outcome, 'already_delivered');
+  assert.equal(first.reason, 'ALREADY_DELIVERED');
+  assert.equal(first.order?.deliveryStatus, 'delivered');
+  assert.equal(first.order?.orderStatus, 'open');
+  assert.equal(first.order?.deliveryFailReason, undefined);
+  assert.deepEqual(port.calls, ['read-order']);
+
+  const second = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: staleFailedOrder.orderNo,
+    requestId: 'retry-already-req-2',
+    traceId: 'retry-already-trace-2',
+  });
+  assert.equal(second.outcome, 'already_delivered');
+  assert.deepEqual(port.calls, ['read-order']);
+});
+
+test('retryPaidAutoDelivery fails closed when authoritative state is unavailable and rejects non-failed orders', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id] };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'guard-cfg', traceId: 'guard-cfg' });
+
+  const failedOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-unavailable-1',
+        orderNo: 'RETRY-UNAVAILABLE-1',
+        accountId: account.id,
+        productId: product.id,
+        deliveryStatus: 'failed',
+        deliveryFailReason: 'XIANYU_IM_NOT_READY',
+      }),
+      source: 'xianyu',
+    },
+  });
+  const pendingOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-pending-1',
+        orderNo: 'RETRY-PENDING-1',
+        accountId: account.id,
+        productId: product.id,
+        deliveryStatus: 'pending',
+        deliveryFailReason: undefined,
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const port = new ReadyPort();
+  port.readOrderResult = undefined;
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    new AutomationWorkflowService(port),
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const blocked = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: failedOrder.orderNo,
+    requestId: 'retry-unavail-req',
+    traceId: 'retry-unavail-trace',
+  });
+  assert.equal(blocked.outcome, 'blocked');
+  assert.equal(blocked.reason, 'AUTHORITATIVE_ORDER_UNAVAILABLE');
+  assert.deepEqual(port.calls, ['read-order']);
+
+  await assert.rejects(
+    () => trigger.retryPaidAutoDelivery({
+      adminId: admin.id,
+      accountId: account.id,
+      orderNo: pendingOrder.orderNo,
+      requestId: 'retry-pending-req',
+      traceId: 'retry-pending-trace',
+    }),
+    (error: unknown) => (error as { code?: string; statusCode?: number })?.code === 'ORDER_RETRY_NOT_FAILED' && (error as { statusCode?: number })?.statusCode === 409,
+  );
+});
+
+test('retryPaidAutoDelivery returns already_delivered without resending when ledger already succeeded', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id] };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'ledger-ok-cfg', traceId: 'ledger-ok-cfg' });
+
+  const staleFailedOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-ledger-ok-1',
+        orderNo: 'RETRY-LEDGER-OK-1',
+        accountId: account.id,
+        productId: product.id,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'failed',
+        deliveryFailReason: 'LOCAL_ORDER_STATUS_PERSIST_FAILED',
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const executionKey = `paid_auto_delivery:${account.id}:${staleFailedOrder.orderNo}`;
+  await store.claimAutomationExecution({ executionKey, fingerprint: 'orig-fp', ownerToken: 'owner-ok', leaseUntil: '2099-01-01T00:00:00.000Z' });
+  await store.completeAutomationExecution({
+    executionKey,
+    ownerToken: 'owner-ok',
+    result: { status: 'succeeded', executionKey, externalRef: 'ext-done-1' },
+    retryable: false,
+  });
+
+  const { PersistentAutomationExecutionLedger } = await import('../src/product-automation.js');
+  const port = new ReadyPort();
+  port.readOrderResult = { ...staleFailedOrder, deliveryStatus: 'pending', orderStatus: 'open', paymentStatus: 'paid', afterSalesStatus: 'none' };
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    new AutomationWorkflowService(port, new PersistentAutomationExecutionLedger(store)),
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const result = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: staleFailedOrder.orderNo,
+    requestId: 'retry-ledger-ok-req',
+    traceId: 'retry-ledger-ok-trace',
+  });
+  assert.equal(result.outcome, 'already_delivered');
+  assert.equal(result.reason, 'ALREADY_DELIVERED');
+  assert.equal(result.order?.deliveryStatus, 'delivered');
+  assert.equal(result.order?.deliveryFailReason, undefined);
+  assert.deepEqual(port.calls, ['read-order']);
+});
+
+test('retryPaidAutoDelivery blocks refunded or closed remote orders without sending', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id] };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'refund-cfg', traceId: 'refund-cfg' });
+
+  const failedOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-refund-1',
+        orderNo: 'RETRY-REFUND-1',
+        accountId: account.id,
+        productId: product.id,
+        deliveryStatus: 'failed',
+        deliveryFailReason: 'coupon_delivery_item_unavailable',
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const port = new ReadyPort();
+  port.readOrderResult = { ...failedOrder, paymentStatus: 'paid', orderStatus: 'open', deliveryStatus: 'pending', afterSalesStatus: 'refunding' };
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    new AutomationWorkflowService(port),
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const result = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: failedOrder.orderNo,
+    requestId: 'retry-refund-req',
+    traceId: 'retry-refund-trace',
+  });
+  assert.equal(result.outcome, 'blocked');
+  assert.equal(result.reason, 'ORDER_NOT_DELIVERABLE');
+  assert.deepEqual(port.calls, ['read-order']);
+});
+
+test('retryPaidAutoDelivery recovers shipment confirmation only when coupon was already sent and MTOP failed', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id], autoConfirm: true };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'ship-only-cfg', traceId: 'ship-only-cfg' });
+
+  const failedOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-ship-only-1',
+        orderNo: 'RETRY-SHIP-ONLY-1',
+        accountId: account.id,
+        productId: product.id,
+        deliveryStatus: 'pending',
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const { PersistentAutomationExecutionLedger } = await import('../src/product-automation.js');
+  const port = new ReadyPort();
+  let failConfirmOnce = true;
+  port.confirmShipment = async () => {
+    port.calls.push('confirm');
+    if (failConfirmOnce) {
+      failConfirmOnce = false;
+      return external('failed', 'MTOP_BUSINESS_ERROR');
+    }
+    return external('succeeded');
+  };
+  port.readOrderResult = { ...failedOrder, paymentStatus: 'paid', orderStatus: 'open', deliveryStatus: 'pending', afterSalesStatus: 'none' };
+
+  const workflow = new AutomationWorkflowService(port, new PersistentAutomationExecutionLedger(store));
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    workflow,
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const initial = await trigger.onOrderRefresh({
+    adminId: admin.id,
+    accountId: account.id,
+    items: [failedOrder],
+    requestId: 'ship-only-initial',
+    traceId: 'ship-only-initial',
+  });
+  assert.equal(initial.results[0]?.status, 'manual_review');
+  assert.equal(initial.results[0]?.reason, 'shipment_confirmation_failed:MTOP_BUSINESS_ERROR');
+  assert.deepEqual(port.calls, ['read-order', 'reserve:delivery', 'send:delivery', 'commit', 'confirm', 'manual:shipment_confirmation_failed:MTOP_BUSINESS_ERROR']);
+
+  port.calls.length = 0;
+  const retried = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: failedOrder.orderNo,
+    requestId: 'ship-only-retry',
+    traceId: 'ship-only-retry',
+  });
+  assert.equal(retried.outcome, 'succeeded');
+  assert.equal(retried.order?.deliveryStatus, 'delivered');
+  assert.deepEqual(port.calls, ['read-order', 'confirm']);
+});
+
+test('retryPaidAutoDelivery fails closed on unknown coupon-send manual_review and never overwrites succeeded or unknown ledger', async () => {
+  const { store, admin, account, product, coupon, configs } = await setup();
+  const config = defaultProductAutomationConfig();
+  config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id] };
+  await configs.update({ adminId: admin.id, productId: product.id, expectedConfigVersion: 1, config, requestId: 'unknown-mr-cfg', traceId: 'unknown-mr-cfg' });
+
+  const unknownOrder = await store.createOrder({
+    adminId: admin.id,
+    order: {
+      ...order({
+        id: 'retry-unknown-mr-1',
+        orderNo: 'RETRY-UNKNOWN-MR-1',
+        accountId: account.id,
+        productId: product.id,
+        deliveryStatus: 'pending',
+        deliveryFailReason: 'coupon_send_result_unknown',
+      }),
+      source: 'xianyu',
+    },
+  });
+
+  const executionKey = `paid_auto_delivery:${account.id}:${unknownOrder.orderNo}`;
+  await store.claimAutomationExecution({ executionKey, fingerprint: 'orig-fp', ownerToken: 'owner-u', leaseUntil: '2099-01-01T00:00:00.000Z' });
+  await store.completeAutomationExecution({
+    executionKey,
+    ownerToken: 'owner-u',
+    result: { status: 'manual_review', executionKey, reason: 'coupon_send_result_unknown' },
+    retryable: false,
+  });
+
+  await assert.rejects(
+    () => store.claimAutomationExecution({ executionKey, fingerprint: 'new-fp', ownerToken: 'owner-u2', leaseUntil: '2099-01-01T00:00:00.000Z', allowFailureRecovery: true }),
+    /AUTOMATION_EXECUTION_FINGERPRINT_CONFLICT/,
+  );
+
+  const succeededKey = `paid_auto_delivery:${account.id}:SUCCEEDED-GUARD`;
+  await store.claimAutomationExecution({ executionKey: succeededKey, fingerprint: 'fp-ok', ownerToken: 'owner-s', leaseUntil: '2099-01-01T00:00:00.000Z' });
+  await store.completeAutomationExecution({
+    executionKey: succeededKey,
+    ownerToken: 'owner-s',
+    result: { status: 'succeeded', executionKey: succeededKey, externalRef: 'ext-1' },
+    retryable: false,
+  });
+  const claimedSucceeded = await store.claimAutomationExecution({ executionKey: succeededKey, fingerprint: 'fp-ok', ownerToken: 'owner-s2', leaseUntil: '2099-01-01T00:00:00.000Z', allowFailureRecovery: true });
+  assert.equal(claimedSucceeded.claimed, false);
+
+  const { PersistentAutomationExecutionLedger } = await import('../src/product-automation.js');
+  const port = new ReadyPort();
+  port.readOrderResult = { ...unknownOrder, paymentStatus: 'paid', orderStatus: 'open', deliveryStatus: 'pending', afterSalesStatus: 'none' };
+  const trigger = new ProductAutomationTrigger(
+    store,
+    configs,
+    new AutomationWorkflowService(port, new PersistentAutomationExecutionLedger(store)),
+    Object.assign(port, { readiness: 'ready' as const }),
+    undefined,
+    testLiveGate(),
+  );
+
+  const retried = await trigger.retryPaidAutoDelivery({
+    adminId: admin.id,
+    accountId: account.id,
+    orderNo: unknownOrder.orderNo,
+    requestId: 'unknown-mr-req',
+    traceId: 'unknown-mr-trace',
+  });
+  assert.equal(retried.outcome, 'failed');
+  assert.deepEqual(port.calls, ['read-order']);
+  const preserved = await store.getAutomationExecution(executionKey);
+  assert.equal((preserved?.result as { reason?: string })?.reason, 'coupon_send_result_unknown');
+});

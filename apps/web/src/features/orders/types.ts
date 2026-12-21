@@ -72,3 +72,15 @@ export interface OrderDetailState {
   error: OrdersLoadError | null;
 }
 
+export type OrderAutoDeliveryRetryOutcome = 'succeeded' | 'already_delivered' | 'blocked' | 'failed';
+
+export interface OrderAutoDeliveryRetryResult {
+  orderNo: string;
+  outcome: OrderAutoDeliveryRetryOutcome;
+  status: string;
+  reason?: string;
+  message: string;
+  executionKey?: string;
+  order?: OrderVM;
+}
+
