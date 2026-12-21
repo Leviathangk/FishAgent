@@ -679,7 +679,7 @@ test('retryPaidAutoDelivery recovers shipment confirmation only when coupon was 
   assert.deepEqual(port.calls, ['read-order', 'confirm']);
 });
 
-test('retryPaidAutoDelivery fails closed on unknown coupon-send manual_review and never overwrites succeeded or unknown ledger', async () => {
+test('retryPaidAutoDelivery resets quarantined DELIVERY_SEND_RESULT_UNKNOWN state after verifying remote pending, while background refresh stays fail-closed and succeeded ledger is never overwritten', async () => {
   const { store, admin, account, product, coupon, configs } = await setup();
   const config = defaultProductAutomationConfig();
   config.paidAutoDelivery = { ...config.paidAutoDelivery, enabled: true, couponBatchIds: [coupon.id] };
@@ -694,26 +694,28 @@ test('retryPaidAutoDelivery fails closed on unknown coupon-send manual_review an
         accountId: account.id,
         productId: product.id,
         deliveryStatus: 'pending',
-        deliveryFailReason: 'coupon_send_result_unknown',
+        deliveryFailReason: 'DELIVERY_SEND_RESULT_UNKNOWN',
       }),
       source: 'xianyu',
     },
   });
 
   const executionKey = `paid_auto_delivery:${account.id}:${unknownOrder.orderNo}`;
+  // Simulate the exact production quarantined state: reserved & quarantined coupon, unknown guard/step, manual_review ledger
+  const reserved = await store.reserveCoupon({ adminId: admin.id, accountId: account.id, batchIds: [coupon.id], quantity: 1, executionKey, purpose: 'delivery' });
+  await store.bindDeliveryReservation({ adminId: admin.id, accountId: account.id, orderNo: unknownOrder.orderNo, reservationId: reserved.reservationId, executionKey });
+  await store.beginDeliverySendStep({ adminId: admin.id, accountId: account.id, orderNo: unknownOrder.orderNo, executionKey, stepKey: `${reserved.items[0]!.itemId}:image:0` });
+  await store.markDeliverySendUnknown({ accountId: account.id, orderNo: unknownOrder.orderNo, executionKey, stepKey: `${reserved.items[0]!.itemId}:image:0` });
+  await store.quarantineCouponReservation({ adminId: admin.id, executionKey, reason: 'DELIVERY_SEND_RESULT_UNKNOWN' });
   await store.claimAutomationExecution({ executionKey, fingerprint: 'orig-fp', ownerToken: 'owner-u', leaseUntil: '2099-01-01T00:00:00.000Z' });
   await store.completeAutomationExecution({
     executionKey,
     ownerToken: 'owner-u',
-    result: { status: 'manual_review', executionKey, reason: 'coupon_send_result_unknown' },
+    result: { status: 'manual_review', executionKey, reason: 'DELIVERY_SEND_RESULT_UNKNOWN' },
     retryable: false,
   });
 
-  await assert.rejects(
-    () => store.claimAutomationExecution({ executionKey, fingerprint: 'new-fp', ownerToken: 'owner-u2', leaseUntil: '2099-01-01T00:00:00.000Z', allowFailureRecovery: true }),
-    /AUTOMATION_EXECUTION_FINGERPRINT_CONFLICT/,
-  );
-
+  // Succeeded ledger must never be claimed or reset
   const succeededKey = `paid_auto_delivery:${account.id}:SUCCEEDED-GUARD`;
   await store.claimAutomationExecution({ executionKey: succeededKey, fingerprint: 'fp-ok', ownerToken: 'owner-s', leaseUntil: '2099-01-01T00:00:00.000Z' });
   await store.completeAutomationExecution({
@@ -724,6 +726,8 @@ test('retryPaidAutoDelivery fails closed on unknown coupon-send manual_review an
   });
   const claimedSucceeded = await store.claimAutomationExecution({ executionKey: succeededKey, fingerprint: 'fp-ok', ownerToken: 'owner-s2', leaseUntil: '2099-01-01T00:00:00.000Z', allowFailureRecovery: true });
   assert.equal(claimedSucceeded.claimed, false);
+  const resetSucceeded = await store.resetFailedAutoDeliveryForManualRetry({ adminId: admin.id, accountId: account.id, orderNo: 'SUCCEEDED-GUARD', executionKey: succeededKey });
+  assert.deepEqual(resetSucceeded, { reset: false, mode: 'skipped', reason: 'ALREADY_SUCCEEDED' });
 
   const { PersistentAutomationExecutionLedger } = await import('../src/product-automation.js');
   const port = new ReadyPort();
@@ -737,6 +741,13 @@ test('retryPaidAutoDelivery fails closed on unknown coupon-send manual_review an
     testLiveGate(),
   );
 
+  // Background automatic refresh MUST still stay fail-closed on DELIVERY_SEND_RESULT_UNKNOWN (never reserves or sends)
+  const bg = await trigger.onOrderRefresh({ adminId: admin.id, accountId: account.id, items: [unknownOrder], requestId: 'bg-refresh', traceId: 'bg-refresh' });
+  assert.notEqual(bg.results[0]?.status, 'succeeded');
+  assert.deepEqual(port.calls, ['read-order']);
+
+  // Explicit operator manual retry verifies remote pending, resets quarantined state, and succeeds
+  port.calls.length = 0;
   const retried = await trigger.retryPaidAutoDelivery({
     adminId: admin.id,
     accountId: account.id,
@@ -744,8 +755,44 @@ test('retryPaidAutoDelivery fails closed on unknown coupon-send manual_review an
     requestId: 'unknown-mr-req',
     traceId: 'unknown-mr-trace',
   });
-  assert.equal(retried.outcome, 'failed');
-  assert.deepEqual(port.calls, ['read-order']);
-  const preserved = await store.getAutomationExecution(executionKey);
-  assert.equal((preserved?.result as { reason?: string })?.reason, 'coupon_send_result_unknown');
+  assert.equal(retried.outcome, 'succeeded');
+  assert.equal(retried.order?.deliveryStatus, 'delivered');
+  assert.equal(retried.order?.deliveryFailReason, undefined);
+  assert.deepEqual(port.calls, ['read-order', 'reserve:delivery', 'send:delivery', 'commit', 'confirm']);
+});
+
+test('resetFailedAutoDeliveryForManualRetry preserves reserved coupon item on partial send success and skips active running ledger', async () => {
+  const { store, admin, account, coupon } = await setup();
+
+  // Active running execution must not be reset
+  const runningKey = `paid_auto_delivery:${account.id}:RUNNING-ORDER-1`;
+  await store.claimAutomationExecution({ executionKey: runningKey, fingerprint: 'fp-run', ownerToken: 'owner-run', leaseUntil: '2099-01-01T00:00:00.000Z' });
+  const runningReset = await store.resetFailedAutoDeliveryForManualRetry({ adminId: admin.id, accountId: account.id, orderNo: 'RUNNING-ORDER-1', executionKey: runningKey });
+  assert.deepEqual(runningReset, { reset: false, mode: 'skipped', reason: 'EXECUTION_RUNNING' });
+
+  // Partial send success (image:0 succeeded, text:0 unknown) must keep original reservation & item reserved, never leaking item back to pool
+  const partialOrderNo = 'PARTIAL-ORDER-1';
+  const partialKey = `paid_auto_delivery:${account.id}:${partialOrderNo}`;
+  const reserved = await store.reserveCoupon({ adminId: admin.id, accountId: account.id, batchIds: [coupon.id], quantity: 1, executionKey: partialKey, purpose: 'delivery' });
+  const itemId = reserved.items[0]!.itemId;
+  await store.bindDeliveryReservation({ adminId: admin.id, accountId: account.id, orderNo: partialOrderNo, reservationId: reserved.reservationId, executionKey: partialKey });
+  await store.beginDeliverySendStep({ adminId: admin.id, accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey, stepKey: `${itemId}:image:0` });
+  await store.completeDeliverySendStep({ accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey, stepKey: `${itemId}:image:0`, externalRef: 'msg-img-1' });
+  await store.beginDeliverySendStep({ adminId: admin.id, accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey, stepKey: `${itemId}:text:0` });
+  await store.markDeliverySendUnknown({ accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey, stepKey: `${itemId}:text:0` });
+  await store.quarantineCouponReservation({ adminId: admin.id, executionKey: partialKey, reason: 'DELIVERY_SEND_RESULT_UNKNOWN' });
+
+  const reset = await store.resetFailedAutoDeliveryForManualRetry({ adminId: admin.id, accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey });
+  assert.deepEqual(reset, { reset: true, mode: 'full' });
+
+  // Original reservation is restored in-place (same reservationId & itemId) so item is not leaked to other orders
+  const restored = await store.getCouponReservation({ adminId: admin.id, reservationId: reserved.reservationId, executionKey: partialKey });
+  assert.equal(restored?.status, 'reserved');
+  assert.equal(restored?.items[0]?.itemId, itemId);
+
+  // Already-succeeded image:0 step is skipped on replay, while text:0 is ready to send
+  const imgReplay = await store.beginDeliverySendStep({ adminId: admin.id, accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey, stepKey: `${itemId}:image:0` });
+  assert.deepEqual(imgReplay, { status: 'succeeded', externalRef: 'msg-img-1' });
+  const txtReplay = await store.beginDeliverySendStep({ adminId: admin.id, accountId: account.id, orderNo: partialOrderNo, executionKey: partialKey, stepKey: `${itemId}:text:0` });
+  assert.deepEqual(txtReplay, { status: 'ready' });
 });

@@ -1614,6 +1614,7 @@ export interface Store {
   completeDeliverySendStep(input: { accountId: string; orderNo: string; executionKey: string; stepKey: string; externalRef?: string }): Promise<boolean>;
   markDeliverySendUnknown(input: { accountId: string; orderNo: string; executionKey: string; stepKey: string }): Promise<void>;
   quarantineCouponReservation(input: { adminId: string; executionKey: string; reason: string }): Promise<boolean>;
+  resetFailedAutoDeliveryForManualRetry(input: { adminId: string; accountId: string; orderNo: string; executionKey: string }): Promise<{ reset: boolean; mode: 'full' | 'shipment_only' | 'skipped'; reason?: string }>;
   getAutomationExecution(executionKey: string): Promise<AutomationExecutionLedgerRecord | undefined>;
   claimAutomationExecution(input: { executionKey: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean }): Promise<{ claimed: boolean; record: AutomationExecutionLedgerRecord }>;
   renewAutomationExecution(input: { executionKey: string; ownerToken: string; leaseUntil: string }): Promise<boolean>;
