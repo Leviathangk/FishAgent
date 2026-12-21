@@ -75,3 +75,11 @@ test('production release clears historical deleted accounts before publishing th
   assert.match(deployScript, /--all-deleted --apply --im-owner-url=http:\/\/127\.0\.0\.1:8080/);
   assert.match(apiDockerfile, /COPY apps\/api\/scripts\/purge-deleted-account\.mjs \.\/scripts\/purge-deleted-account\.mjs/);
 });
+
+test('已激活发货 gate 时允许从中断停机状态恢复部署，不因旧容器未运行死锁', () => {
+  assert.match(deployScript, /run --rm --no-deps api test -f scripts\/verify-delivery-cutover\.mjs/);
+  assert.match(deployScript, /run --rm --no-deps worker test -f scripts\/verify-delivery-cutover\.mjs/);
+  assert.match(deployScript, /service_running\(\)/);
+  assert.match(deployScript, /if service_running "\$svc"; then[\s\S]*exec -T "\$svc" test -f scripts\/verify-delivery-cutover\.mjs/);
+  assert.match(deployScript, /if \(\( first_cutover == 1 \)\); then[\s\S]*backend_services_running \|\| fail '旧 API\/worker 未同时运行/);
+});
