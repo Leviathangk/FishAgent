@@ -1,5 +1,5 @@
 import { auditDedupeKey, cleanupBatchLimit, quarantineDedupeKey } from './record-retention-policy.js';
-import { isRecoverableAutomationSkip } from './product-automation-execution-policy.js';
+import { isRecoverableAutomationSkip, isRecoverableManualRetryFailure } from './product-automation-execution-policy.js';
 import { messageConnectionStatus } from './account-connection.js';
 import { purgeMemoryRepairAccount } from './auto-reply-repair-repository.js';
 import { purgeMemoryAccount } from './account-purge-memory.js';
@@ -2536,7 +2536,7 @@ export class MemoryStore implements Store {
     const record = this.automationExecutions.get(executionKey);
     return record ? structuredClone(record) : undefined;
   }
-  async claimAutomationExecution(input: { executionKey: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean }): Promise<{ claimed: boolean; record: AutomationExecutionLedgerRecord }> {
+  async claimAutomationExecution(input: { executionKey: string; fingerprint: string; ownerToken: string; leaseUntil: string; allowManualReviewRecovery?: boolean; allowFailureRecovery?: boolean }): Promise<{ claimed: boolean; record: AutomationExecutionLedgerRecord }> {
     const now = new Date().toISOString();
     const existing = this.automationExecutions.get(input.executionKey);
     if (!existing) {
@@ -2544,12 +2544,14 @@ export class MemoryStore implements Store {
       this.automationExecutions.set(input.executionKey, record);
       return { claimed: true, record: structuredClone(record) };
     }
-    const recoverManualReview = Boolean(input.allowManualReviewRecovery && existing.status === 'completed' && (existing.result as { status?: unknown } | undefined)?.status === 'manual_review');
+    const resultStatus = (existing.result as { status?: unknown } | undefined)?.status;
+    const recoverManualReview = Boolean(input.allowManualReviewRecovery && existing.status === 'completed' && resultStatus === 'manual_review');
+    const recoverFailure = Boolean(input.allowFailureRecovery && existing.status === 'completed' && isRecoverableManualRetryFailure(existing.result));
     const recoverSkipped = existing.status === 'completed' && isRecoverableAutomationSkip(existing.result);
-    if (existing.fingerprint !== input.fingerprint && !(existing.status === 'completed' && existing.retryable) && !recoverManualReview && !recoverSkipped) throw new Error('AUTOMATION_EXECUTION_FINGERPRINT_CONFLICT');
-    if (existing.status === 'completed' && (existing.retryable || recoverManualReview || recoverSkipped)) existing.fingerprint = input.fingerprint;
+    if (existing.fingerprint !== input.fingerprint && !(existing.status === 'completed' && existing.retryable) && !recoverManualReview && !recoverFailure && !recoverSkipped) throw new Error('AUTOMATION_EXECUTION_FINGERPRINT_CONFLICT');
+    if (existing.status === 'completed' && (existing.retryable || recoverManualReview || recoverFailure || recoverSkipped)) existing.fingerprint = input.fingerprint;
     const expired = existing.status === 'running' && (!existing.leaseUntil || Date.parse(existing.leaseUntil) <= Date.now());
-    if ((existing.status === 'completed' && (existing.retryable || recoverManualReview || recoverSkipped)) || expired) {
+    if ((existing.status === 'completed' && (existing.retryable || recoverManualReview || recoverFailure || recoverSkipped)) || expired) {
       existing.status = 'running';
       existing.result = undefined;
       existing.retryable = false;
@@ -2600,7 +2602,7 @@ export class MemoryStore implements Store {
     if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const order = [...this.orders.values()].find((candidate) => candidate.accountId === input.accountId && candidate.orderNo === input.orderNo);
     if (!order) return undefined;
-    Object.assign(order, { deliveryStatus: 'delivered' as const, deliveryFailReason: undefined, updatedAt: new Date().toISOString(), configVersion: order.configVersion + 1 });
+    Object.assign(order, { deliveryStatus: 'delivered' as const, orderStatus: order.orderStatus === 'failed' ? 'open' as const : order.orderStatus, deliveryFailReason: undefined, updatedAt: new Date().toISOString(), configVersion: order.configVersion + 1 });
     return this.enrichOrder(order);
   }
   async updateOrderDelivery(input: { adminId: string; accountId: string; orderNo: string; deliveryStatus: DeliveryStatus; deliveryFailReason?: string; deliveryType?: OrderRecord['deliveryType'] }): Promise<OrderRecord | undefined> {

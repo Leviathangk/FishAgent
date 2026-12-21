@@ -1,11 +1,12 @@
 import type { ApiError } from '../../api/http';
 import type { AccountVM } from '../accounts/types';
-import type { AfterSalesStatus, DeliveryStatus, OrderFilters, OrderStatus, OrderVM, OrdersPageVM, PaymentStatus } from './types';
+import type { AfterSalesStatus, DeliveryStatus, OrderAutoDeliveryRetryOutcome, OrderAutoDeliveryRetryResult, OrderFilters, OrderStatus, OrderVM, OrdersPageVM, PaymentStatus } from './types';
 
 export interface OrdersApi {
   list(filters: OrderFilters): Promise<OrdersPageVM>;
   getDetail(orderNo: string, accountId?: string): Promise<OrderVM>;
   refresh(accountId?: string): Promise<void>;
+  retryAutoDelivery?(orderNo: string, accountId?: string): Promise<OrderAutoDeliveryRetryResult>;
 }
 
 interface OrdersEnvelope {
@@ -23,6 +24,7 @@ const paymentStatuses: PaymentStatus[] = ['unpaid', 'paid', 'closed', 'unknown']
 const orderStatuses: OrderStatus[] = ['open', 'cancelling', 'cancelled', 'completed', 'closed', 'failed'];
 const deliveryStatuses: DeliveryStatus[] = ['pending', 'reserving', 'delivered', 'partially_delivered', 'failed', 'cancelled'];
 const afterSalesStatuses: AfterSalesStatus[] = ['none', 'requested', 'refunding', 'refunded', 'rejected', 'closed'];
+const retryOutcomes: OrderAutoDeliveryRetryOutcome[] = ['succeeded', 'already_delivered', 'blocked', 'failed'];
 
 function asObject(value: unknown): Record<string, unknown> { return typeof value === 'object' && value ? value as Record<string, unknown> : {}; }
 function pick(payload: OrdersEnvelope): unknown[] {
@@ -129,6 +131,27 @@ export function createOrdersApi(options: { get: <T>(path: string) => Promise<T>;
     async refresh(accountId) {
       await options.post('/api/v1/orders/refresh', accountId ? { accountId } : {}, { headers: { 'Idempotency-Key': `order-refresh-${accountId ?? 'active'}-${Date.now()}` } });
     },
+    async retryAutoDelivery(orderNo, accountId) {
+      const nonce = typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const payload = await options.post<unknown>(
+        `/api/v1/orders/${encodeURIComponent(orderNo)}/retry-auto-delivery`,
+        accountId ? { accountId } : {},
+        { headers: { 'Idempotency-Key': `order-retry-auto-delivery-${accountId ?? 'active'}-${orderNo}-${nonce}` } },
+      );
+      const body = asObject(payload);
+      const data = asObject(body.data ?? payload);
+      return {
+        orderNo: String(data.orderNo ?? data.order_no ?? orderNo),
+        outcome: asStatus(data.outcome, retryOutcomes, 'failed'),
+        status: String(data.status ?? 'failed'),
+        reason: typeof data.reason === 'string' && data.reason.trim() ? data.reason.trim() : undefined,
+        message: typeof data.message === 'string' && data.message.trim() ? data.message.trim() : '重试发货完成',
+        executionKey: typeof (data.executionKey ?? data.execution_key) === 'string' ? String(data.executionKey ?? data.execution_key) : undefined,
+        order: data.order ? mapOrder(data.order, accountId) : undefined,
+      };
+    },
   };
 }
 
@@ -169,6 +192,27 @@ export function createMockOrdersApi(): OrdersApi {
       return cloneOrder(order);
     },
     async refresh() { return undefined; },
+    async retryAutoDelivery(orderNo) {
+      const order = mockOrders.find((item) => item.orderNo === orderNo);
+      if (!order) throw Object.assign(new Error('订单不存在'), { status: 404 });
+      if (order.deliveryStatus === 'delivered' || order.orderStatus === 'completed') {
+        return {
+          orderNo: order.orderNo,
+          outcome: 'already_delivered',
+          status: 'skipped',
+          reason: 'ALREADY_DELIVERED',
+          message: '订单已发货，已同步最新状态，未重复发货',
+          order: cloneOrder(order),
+        };
+      }
+      return {
+        orderNo: order.orderNo,
+        outcome: 'succeeded',
+        status: 'succeeded',
+        message: '重试发货成功',
+        order: { ...cloneOrder(order), orderStatus: order.orderStatus === 'failed' ? 'open' : order.orderStatus, deliveryStatus: 'delivered', deliveryFailReason: undefined },
+      };
+    },
   };
 }
 

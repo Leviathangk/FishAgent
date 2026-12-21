@@ -1742,7 +1742,7 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     const accountId = optionalString(ctx.body.accountId);
     return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await orders.refresh({ adminId: authContext.admin.id, accountId, pageSize: ctx.body.pageSize, maxPages: ctx.body.maxPages, requestId: ctx.requestId, traceId: ctx.traceId })));
   }
-  const orderActionMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/(delivery-preview|deliver|cancel|retry)$/);
+  const orderActionMatch = ctx.path.match(/^\/api\/v1\/orders\/([^/]+)\/(delivery-preview|deliver|cancel|retry|retry-auto-delivery)$/);
   if (orderActionMatch) {
     const orderNo = decodeURIComponent(orderActionMatch[1]);
     const action = orderActionMatch[2];
@@ -1757,6 +1757,12 @@ async function dispatch(runtime: AppRuntime, ctx: RequestContext, response: Serv
     }
     if (action === 'retry' && ctx.method === 'POST') {
       return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.retry({ adminId: authContext.admin.id, accountId, orderNo, idempotencyKey: requireIdempotencyKey(ctx), requestId: ctx.requestId, traceId: ctx.traceId })));
+    }
+    if (action === 'retry-auto-delivery' && ctx.method === 'POST') {
+      return mutation(runtime, ctx, authContext, accountId, async () => {
+        await orders.get({ adminId: authContext.admin.id, orderNo, accountId });
+        return success(ctx, await runtime.productAutomationTrigger.retryPaidAutoDelivery({ adminId: authContext.admin.id, accountId, orderNo, requestId: ctx.requestId, traceId: ctx.traceId }));
+      });
     }
     if (action === 'cancel' && ctx.method === 'POST') {
       return mutation(runtime, ctx, authContext, accountId, async () => success(ctx, await runtime.orderDelivery.cancel({ adminId: authContext.admin.id, accountId, orderNo, requestId: ctx.requestId, traceId: ctx.traceId })));
