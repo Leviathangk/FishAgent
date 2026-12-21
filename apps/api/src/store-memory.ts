@@ -803,6 +803,79 @@ export class MemoryStore implements Store {
       return true;
     });
   }
+  async resetFailedAutoDeliveryForManualRetry(input: { adminId: string; accountId: string; orderNo: string; executionKey: string }): Promise<{ reset: boolean; mode: 'full' | 'shipment_only' | 'skipped'; reason?: string }> {
+    return this.withCouponReservationLock(async () => {
+      if (!(await this.hasAccountScope(input.adminId, input.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+      const ledger = this.automationExecutions.get(input.executionKey);
+      if (ledger) {
+        const resultStatus = (ledger.result as { status?: unknown } | undefined)?.status;
+        if (ledger.status === 'completed' && resultStatus === 'succeeded') {
+          return { reset: false, mode: 'skipped', reason: 'ALREADY_SUCCEEDED' };
+        }
+        if (ledger.status === 'running' && ledger.leaseUntil && Date.parse(ledger.leaseUntil) > Date.now()) {
+          return { reset: false, mode: 'skipped', reason: 'EXECUTION_RUNNING' };
+        }
+      }
+
+      const key = `${input.accountId}:${input.orderNo}`;
+      const reservation = [...this.couponReservations.values()].find((item) => item.executionKey === input.executionKey && item.accountId === input.accountId);
+      if (reservation?.status === 'committed') {
+        const shipmentStepKey = `${key}:shipment`;
+        const shipmentStep = this.deliverySteps.get(shipmentStepKey);
+        if (shipmentStep && shipmentStep.executionKey === input.executionKey && shipmentStep.status !== 'succeeded') {
+          this.deliverySteps.delete(shipmentStepKey);
+        }
+        const guard = this.deliveryGuards.get(key);
+        if (guard && guard.executionKey === input.executionKey && guard.status === 'unknown') {
+          guard.status = 'active';
+        }
+        return { reset: true, mode: 'shipment_only' };
+      }
+
+      let hasSucceededStep = false;
+      for (const [stepKey, step] of [...this.deliverySteps.entries()]) {
+        if (!stepKey.startsWith(`${key}:`) || step.executionKey !== input.executionKey) continue;
+        if (step.status === 'succeeded') hasSucceededStep = true;
+        else this.deliverySteps.delete(stepKey);
+      }
+
+      if (hasSucceededStep) {
+        if (reservation && (reservation.status === 'quarantined' || reservation.status === 'reserved')) {
+          const leaseUntil = new Date(Date.now() + 15 * 60_000).toISOString();
+          reservation.status = 'reserved';
+          reservation.reason = undefined;
+          reservation.leaseUntil = leaseUntil;
+          reservation.updatedAt = new Date().toISOString();
+          for (const ref of reservation.items) {
+            const item = this.couponItems.get(ref.itemId);
+            if (item && item.status === 'reserved') item.reservedUntil = leaseUntil;
+          }
+        }
+        const guard = this.deliveryGuards.get(key);
+        if (guard && guard.executionKey === input.executionKey) guard.status = 'active';
+      } else {
+        if (reservation) {
+          for (const ref of reservation.items) {
+            const item = this.couponItems.get(ref.itemId);
+            if (item && item.status === 'reserved') {
+              item.status = 'available';
+              item.reservedUntil = undefined;
+            }
+          }
+          this.couponReservations.delete(reservation.reservationId);
+        }
+        const guard = this.deliveryGuards.get(key);
+        if (guard && guard.executionKey === input.executionKey) this.deliveryGuards.delete(key);
+        const confirmation = this.deliveryConfirmations.get(key);
+        if (confirmation && confirmation.executionKey === input.executionKey) this.deliveryConfirmations.delete(key);
+      }
+      if (ledger && ledger.status === 'completed') {
+        ledger.retryable = true;
+        ledger.updatedAt = new Date().toISOString();
+      }
+      return { reset: true, mode: 'full' };
+    });
+  }
   async createOrder(input: { adminId: string; order: Omit<OrderRecord, 'id' | 'createdAt' | 'updatedAt' | 'configVersion' | 'source'> & { id?: string; createdAt?: string; updatedAt?: string; configVersion?: number; source?: OrderSource } }): Promise<OrderRecord> {
     if (!(await this.hasAccountScope(input.adminId, input.order.accountId))) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
     const duplicate = [...this.orders.values()].find((order) => order.orderNo === input.order.orderNo && order.accountId === input.order.accountId);

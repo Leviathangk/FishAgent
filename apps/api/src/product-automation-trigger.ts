@@ -310,6 +310,42 @@ export class ProductAutomationTrigger {
       return response;
     }
 
+    const executionKey = `paid_auto_delivery:${order.accountId}:${order.orderNo}`;
+    const resetResult = await this.store.resetFailedAutoDeliveryForManualRetry({
+      adminId: input.adminId,
+      accountId: order.accountId,
+      orderNo: order.orderNo,
+      executionKey,
+    });
+    if (!resetResult.reset && resetResult.reason === 'ALREADY_SUCCEEDED') {
+      const synced = (await this.store.markOrderDelivered({ adminId: input.adminId, accountId: order.accountId, orderNo: order.orderNo })) ?? order;
+      const latestOrder = (await this.store.getOrder(input.adminId, order.orderNo, order.accountId)) ?? synced;
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'already_delivered',
+        status: 'skipped',
+        executionKey,
+        reason: 'ALREADY_DELIVERED',
+        message: '订单已发货，已同步最新状态，未重复发货',
+        order: latestOrder,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+    if (!resetResult.reset && resetResult.reason === 'EXECUTION_RUNNING') {
+      const response: OrderAutoDeliveryRetryResult = {
+        orderNo: order.orderNo,
+        outcome: 'blocked',
+        status: 'skipped',
+        executionKey,
+        reason: 'EXECUTION_RUNNING',
+        message: '该订单当前正在执行自动发货，请稍后刷新查看结果',
+        order,
+      };
+      await this.recordRetryAudit(input, response);
+      return response;
+    }
+
     try {
       const result = await this.workflow.handlePaymentPaid({
         adminId: input.adminId,

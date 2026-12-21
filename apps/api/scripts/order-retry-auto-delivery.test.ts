@@ -190,6 +190,54 @@ test('POST /api/v1/orders/:orderNo/retry-auto-delivery enforces validation, scop
     assert.equal(succeeded.body.data?.outcome, 'succeeded');
     assert.equal((succeeded.body.data?.order as { deliveryStatus?: string })?.deliveryStatus, 'delivered');
     assert.equal(confirmCalls, 1);
+
+    // 7. Quarantined DELIVERY_SEND_RESULT_UNKNOWN order (exact production failure state) -> resets guard/step/reservation and succeeds
+    const quarantinedOrderNo = 'XY-RETRY-HTTP-QUARANTINED-003';
+    await runtime.store.createOrder({
+      adminId,
+      order: {
+        accountId: account.id,
+        orderNo: quarantinedOrderNo,
+        buyerId: 'buyer-http-1',
+        buyerName: '测试买家',
+        buyerNickname: '测试买家',
+        itemId: 'item-retry-1',
+        itemTitle: '自动发货测试商品',
+        amountMinor: 500,
+        paymentStatus: 'paid',
+        orderStatus: 'open',
+        deliveryStatus: 'pending',
+        deliveryFailReason: 'DELIVERY_SEND_RESULT_UNKNOWN',
+        afterSalesStatus: 'none',
+        deliveryType: 'coupon_only',
+        productId: product.id,
+        source: 'xianyu',
+      },
+    });
+    const qKey = `paid_auto_delivery:${account.id}:${quarantinedOrderNo}`;
+    const qRes = await runtime.store.reserveCoupon({ adminId, accountId: account.id, batchIds: [batch.id], quantity: 1, executionKey: qKey, purpose: 'delivery' });
+    await runtime.store.bindDeliveryReservation({ adminId, accountId: account.id, orderNo: quarantinedOrderNo, reservationId: qRes.reservationId, executionKey: qKey });
+    await runtime.store.beginDeliverySendStep({ adminId, accountId: account.id, orderNo: quarantinedOrderNo, executionKey: qKey, stepKey: `${qRes.items[0]!.itemId}:image:0` });
+    await runtime.store.markDeliverySendUnknown({ accountId: account.id, orderNo: quarantinedOrderNo, executionKey: qKey, stepKey: `${qRes.items[0]!.itemId}:image:0` });
+    await runtime.store.quarantineCouponReservation({ adminId, executionKey: qKey, reason: 'DELIVERY_SEND_RESULT_UNKNOWN' });
+    await runtime.store.claimAutomationExecution({ executionKey: qKey, fingerprint: 'stale-fp', ownerToken: 'q-owner', leaseUntil: '2099-01-01T00:00:00.000Z' });
+    await runtime.store.completeAutomationExecution({
+      executionKey: qKey,
+      ownerToken: 'q-owner',
+      result: { status: 'manual_review', executionKey: qKey, reason: 'DELIVERY_SEND_RESULT_UNKNOWN' },
+      retryable: false,
+    });
+
+    const recovered = await request(`/api/v1/orders/${encodeURIComponent(quarantinedOrderNo)}/retry-auto-delivery`, {
+      method: 'POST',
+      headers: { cookie, 'X-CSRF-Token': csrf, 'Idempotency-Key': 'retry-quarantined-1' },
+      body: JSON.stringify({ accountId: account.id }),
+    });
+    assert.equal(recovered.response.status, 200);
+    assert.equal(recovered.body.data?.outcome, 'succeeded');
+    assert.equal((recovered.body.data?.order as { deliveryStatus?: string })?.deliveryStatus, 'delivered');
+    assert.equal((recovered.body.data?.order as { deliveryFailReason?: string })?.deliveryFailReason, undefined);
+    assert.equal(confirmCalls, 2);
   } finally {
     await runtime.close();
   }

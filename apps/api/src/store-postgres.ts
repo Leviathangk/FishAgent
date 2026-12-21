@@ -1030,6 +1030,61 @@ export class PostgresStore implements Store {
       return Boolean(changed.rows[0]);
     } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
   }
+  async resetFailedAutoDeliveryForManualRetry(input: { adminId: string; accountId: string; orderNo: string; executionKey: string }): Promise<{ reset: boolean; mode: 'full' | 'shipment_only' | 'skipped'; reason?: string }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const scoped = await client.query("select 1 from auth.account_scopes where admin_id=$1 and account_id=$2 and status='active' and (expires_at is null or expires_at>now()) limit 1", [input.adminId, input.accountId]);
+      if (!scoped.rows[0]) throw new Error('ACCOUNT_SCOPE_FORBIDDEN');
+
+      const ledgerResult = await client.query('select status, lease_until, result_json from automation.execution_ledger where execution_key=$1 for update', [input.executionKey]);
+      const ledger = ledgerResult.rows[0];
+      if (ledger) {
+        const resultStatus = ledger.result_json && typeof ledger.result_json === 'object' ? (ledger.result_json as { status?: unknown }).status : undefined;
+        if (ledger.status === 'completed' && resultStatus === 'succeeded') {
+          await client.query('commit');
+          return { reset: false, mode: 'skipped', reason: 'ALREADY_SUCCEEDED' };
+        }
+        if (ledger.status === 'running' && ledger.lease_until && new Date(String(ledger.lease_until)).getTime() > Date.now()) {
+          await client.query('commit');
+          return { reset: false, mode: 'skipped', reason: 'EXECUTION_RUNNING' };
+        }
+      }
+
+      const reservationResult = await client.query('select id, status from coupons.coupon_reservations where execution_key=$1 and account_id=$2 for update', [input.executionKey, input.accountId]);
+      const reservation = reservationResult.rows[0];
+      await client.query('select 1 from orders.delivery_send_guards where account_id=$1 and order_no=$2 for update', [input.accountId, input.orderNo]);
+      if (reservation?.status === 'committed') {
+        await client.query("delete from orders.delivery_send_steps where account_id=$1 and order_no=$2 and execution_key=$3 and step_key='shipment' and status<>'succeeded'", [input.accountId, input.orderNo, input.executionKey]);
+        await client.query("update orders.delivery_send_guards set status='active', updated_at=now() where account_id=$1 and order_no=$2 and execution_key=$3 and status='unknown'", [input.accountId, input.orderNo, input.executionKey]);
+        await client.query('commit');
+        return { reset: true, mode: 'shipment_only' };
+      }
+
+      await client.query("delete from orders.delivery_send_steps where account_id=$1 and order_no=$2 and execution_key=$3 and status<>'succeeded'", [input.accountId, input.orderNo, input.executionKey]);
+      const remainingSteps = await client.query("select 1 from orders.delivery_send_steps where account_id=$1 and order_no=$2 and execution_key=$3 and status='succeeded' limit 1", [input.accountId, input.orderNo, input.executionKey]);
+      if (remainingSteps.rows[0]) {
+        if (reservation && (reservation.status === 'quarantined' || reservation.status === 'reserved')) {
+          await client.query("update coupons.coupon_reservations set status='reserved', reason=null, lease_until=now()+interval '15 minutes', updated_at=now() where id=$1", [reservation.id]);
+          await client.query("update coupons.coupon_items i set reserved_until=now()+interval '15 minutes' from coupons.coupon_reservation_items ri where ri.reservation_id=$1 and ri.item_id=i.id and i.status='reserved'", [reservation.id]);
+        }
+        await client.query("update orders.delivery_send_guards set status='active', updated_at=now() where account_id=$1 and order_no=$2 and execution_key=$3", [input.accountId, input.orderNo, input.executionKey]);
+      } else {
+        if (reservation) {
+          await client.query("update coupons.coupon_items i set status='available', reserved_until=null from coupons.coupon_reservation_items ri where ri.reservation_id=$1 and ri.item_id=i.id and i.status='reserved'", [reservation.id]);
+          await client.query('delete from coupons.coupon_reservation_items where reservation_id=$1', [reservation.id]);
+          await client.query('delete from coupons.coupon_reservations where id=$1', [reservation.id]);
+        }
+        await client.query('delete from orders.delivery_send_guards where account_id=$1 and order_no=$2 and execution_key=$3', [input.accountId, input.orderNo, input.executionKey]);
+        await client.query('delete from orders.delivery_confirmation_snapshots where account_id=$1 and order_no=$2 and execution_key=$3', [input.accountId, input.orderNo, input.executionKey]);
+      }
+      if (ledger && ledger.status === 'completed') {
+        await client.query("update automation.execution_ledger set retryable=true, updated_at=now() where execution_key=$1 and status='completed' and coalesce(result_json->>'status', '')<>'succeeded'", [input.executionKey]);
+      }
+      await client.query('commit');
+      return { reset: true, mode: 'full' };
+    } catch (error) { await client.query('rollback'); throw error; } finally { client.release(); }
+  }
   async getAutomationExecution(executionKey: string): Promise<AutomationExecutionLedgerRecord | undefined> {
     const result = await this.pool.query('select * from automation.execution_ledger where execution_key=$1 limit 1', [executionKey]);
     return result.rows[0] ? this.toAutomationExecution(result.rows[0]) : undefined;
