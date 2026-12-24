@@ -2364,7 +2364,7 @@ function summarizeCompactData(value: unknown, maxChars = 280): string {
   }
 }
 
-function serializeToolResultForModel(toolName: string, modelResult: Record<string, unknown>): string {
+export function serializeToolResultForModel(toolName: string, modelResult: Record<string, unknown>): string {
   if (modelResult.ok !== true || modelResult.kind === 'write_plan') return JSON.stringify(modelResult);
   const content = typeof modelResult.content === 'string' ? modelResult.content : '';
   const data = isRecord(modelResult.data) ? modelResult.data : undefined;
@@ -2390,10 +2390,22 @@ function serializeToolResultForModel(toolName: string, modelResult: Record<strin
     return JSON.stringify(rest);
   }
 
-  // For skill execution, when structured `data.parsed` is present, avoid duplicating a large raw JSON `content`.
+  // For skill execution, ONLY omit `content` when it is strictly a single JSON document identical to `data.parsed`.
+  // Multi-line NDJSON outputs (where `data.parsed` only holds the last JSON line, e.g. an artifact summary while
+  // earlier lines hold actual search results/IDs) MUST preserve `content` in full.
   if (toolName === 'pi_skill_exec' && isRecord(data.parsed) && content.length > 500) {
-    const { content: _omitted, ...rest } = modelResult;
-    return JSON.stringify(rest);
+    const trimmed = content.trim();
+    if (!trimmed.includes('\n')) {
+      try {
+        const parsedContent = JSON.parse(trimmed);
+        if (JSON.stringify(canonicalJson(parsedContent)) === JSON.stringify(canonicalJson(data.parsed))) {
+          const { content: _omitted, ...rest } = modelResult;
+          return JSON.stringify(rest);
+        }
+      } catch {
+        // Non-JSON or partial content must be preserved.
+      }
+    }
   }
 
   return JSON.stringify(modelResult);

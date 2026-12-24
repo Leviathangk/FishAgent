@@ -17,7 +17,7 @@ import { ProductAutomationService } from '../src/product-automation.js';
 import { ProductKnowledgeBaseService } from '../src/product-knowledge-base.js';
 import { WorkspaceCommandOrchestrator } from '../src/workspace-commands.js';
 import { WorkspaceService } from '../src/workspace.js';
-import { PiRuntimeAdapter, type ModelClient } from '../src/pi-runtime.js';
+import { PiRuntimeAdapter, serializeToolResultForModel, type ModelClient } from '../src/pi-runtime.js';
 import { PiSkillManager } from '../src/pi-skills.js';
 
 async function createFixture() {
@@ -436,4 +436,31 @@ test('Opt 2 failure semantics: batch confirmation enforces agent_settings expect
     () => workspace.retryRun({ adminId: f.admin.id, runId: run2.id, requestId: 'req-retry', traceId: 'trc-retry' }),
     (err: unknown) => (err as { code?: string })?.code === 'PARTIAL_BATCH_RETRY_FORBIDDEN',
   );
+});
+
+test('Wire compression preserves multi-line NDJSON pi_skill_exec content and only omits exact single-JSON duplicates', () => {
+  const line1 = JSON.stringify({ code: 0, data: { total: 1, file_list: [{ fid: 'FID-123456', filename: '语音转文字', padding: 'x'.repeat(500) }] } });
+  const line2 = JSON.stringify({ type: 'artifact', code: 0, data: { count: 1, file_path: '/tmp/result.jsonl' } });
+  const ndjsonWire = serializeToolResultForModel('pi_skill_exec', {
+    ok: true,
+    kind: 'read',
+    title: 'skill | search',
+    summary: 'Skill execution complete',
+    content: `${line1}\n${line2}`,
+    data: { code: 0, parsed: JSON.parse(line2), status: 'succeeded' },
+  });
+  assert.equal(ndjsonWire.includes('FID-123456'), true, 'NDJSON multi-line stdout must never drop earlier result lines containing IDs');
+
+  const singleObj = { code: 0, data: { share_url: 'https://example.test/s/abc', padding: 'y'.repeat(550) } };
+  const singleWire = serializeToolResultForModel('pi_skill_exec', {
+    ok: true,
+    kind: 'read',
+    title: 'skill | share',
+    summary: 'Skill execution complete',
+    content: JSON.stringify(singleObj),
+    data: { code: 0, parsed: singleObj, status: 'succeeded' },
+  });
+  const parsedWire = JSON.parse(singleWire) as Record<string, unknown>;
+  assert.equal('content' in parsedWire, false, 'exact single-JSON duplicate should still be omitted to save tokens');
+  assert.equal(singleWire.includes('https://example.test/s/abc'), true);
 });
