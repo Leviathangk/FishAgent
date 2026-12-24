@@ -592,13 +592,17 @@ export class WorkspaceService {
       if (items.length > 0) {
         await this.coupons.importItems({ adminId: input.adminId, batchId, contents: items, requestId: input.requestId, traceId: input.traceId });
       }
-      await this.audit({ actorId: input.adminId, action: 'workspace.coupon.created', targetRef: batchId, requestId: input.requestId, traceId: input.traceId, payload: { purpose, itemCount: items.length, redacted: true, batchConfirmationId: input.confirmation.id }, accountId: input.run.accountId });
-      await this.store.appendRunEvent({ runId: input.run.id, eventType: 'workspace.coupon.created', payload: { status: 'succeeded', batchId, label, purpose, itemCount: items.length, redacted: true, ...(mutationFingerprint ? { mutationFingerprint } : {}) } });
+      const rawMetadata = metadata as Record<string, unknown>;
+      const textContentLength = typeof rawMetadata.textContent === 'string' ? rawMetadata.textContent.trim().length : 0;
+      const hasTextContent = textContentLength > 0;
+      const configured = purpose === 'text' ? hasTextContent : purpose === 'data' ? items.length > 0 || Boolean(typeof rawMetadata.dataContent === 'string' && rawMetadata.dataContent.trim()) : purpose === 'api' ? Boolean(rawMetadata.apiConfig && typeof rawMetadata.apiConfig === 'object' && typeof (rawMetadata.apiConfig as Record<string, unknown>).url === 'string' && String((rawMetadata.apiConfig as Record<string, unknown>).url).trim()) : Array.isArray(rawMetadata.imageUrls) && rawMetadata.imageUrls.length > 0;
+      await this.audit({ actorId: input.adminId, action: 'workspace.coupon.created', targetRef: batchId, requestId: input.requestId, traceId: input.traceId, payload: { purpose, itemCount: items.length, configured, hasTextContent, textContentLength, redacted: true, batchConfirmationId: input.confirmation.id }, accountId: input.run.accountId });
+      await this.store.appendRunEvent({ runId: input.run.id, eventType: 'workspace.coupon.created', payload: { status: 'succeeded', batchId, label, purpose, itemCount: items.length, configured, hasTextContent, textContentLength, redacted: true, ...(mutationFingerprint ? { mutationFingerprint } : {}) } });
       return {
         action,
         summary: `卡券“${label}”已创建`,
-        outputSummary: `卡券“${label}”已创建（编号 ${batchId}）`,
-        data: { batchId, label, purpose, itemCount: items.length, redacted: true },
+        outputSummary: `卡券“${label}”已创建（编号 ${batchId}${hasTextContent ? `，正文已写入 ${textContentLength} 字` : ''}）`,
+        data: { batchId, label, purpose, itemCount: items.length, configured, hasTextContent, textContentLength, redacted: true },
         mutationFingerprint,
       };
     }
@@ -864,18 +868,22 @@ export class WorkspaceService {
       }
       const batchId = String((created as Record<string, unknown>).batchId ?? '');
       if (!(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: batchId }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'coupon outbox completion failed');
+      const rawMetadata = metadata as Record<string, unknown>;
+      const textContentLength = typeof rawMetadata.textContent === 'string' ? rawMetadata.textContent.trim().length : 0;
+      const hasTextContent = textContentLength > 0;
+      const configured = purpose === 'text' ? hasTextContent : purpose === 'data' ? items.length > 0 || Boolean(typeof rawMetadata.dataContent === 'string' && rawMetadata.dataContent.trim()) : purpose === 'api' ? Boolean(rawMetadata.apiConfig && typeof rawMetadata.apiConfig === 'object' && typeof (rawMetadata.apiConfig as Record<string, unknown>).url === 'string' && String((rawMetadata.apiConfig as Record<string, unknown>).url).trim()) : Array.isArray(rawMetadata.imageUrls) && rawMetadata.imageUrls.length > 0;
       const mutationFingerprint = typeof input.confirmation.manifest.mutationFingerprint === 'string' ? input.confirmation.manifest.mutationFingerprint : undefined;
-      await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.coupon.created', payload: { status: 'succeeded', batchId, label, purpose, itemCount: items.length, redacted: true, ...(mutationFingerprint ? { mutationFingerprint } : {}) } });
+      await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.coupon.created', payload: { status: 'succeeded', batchId, label, purpose, itemCount: items.length, configured, hasTextContent, textContentLength, redacted: true, ...(mutationFingerprint ? { mutationFingerprint } : {}) } });
       await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.outbox.completed', payload: { outboxId: queued.record.id, status: 'succeeded', operation: 'coupon_create', externalOutcome: 'known_success' } });
-      await this.audit({ actorId: input.input.adminId, action: 'workspace.coupon.created', targetRef: batchId, requestId: input.requestId, traceId: input.traceId, payload: { purpose, itemCount: items.length, redacted: true }, accountId: input.bundle.run.accountId });
+      await this.audit({ actorId: input.input.adminId, action: 'workspace.coupon.created', targetRef: batchId, requestId: input.requestId, traceId: input.traceId, payload: { purpose, itemCount: items.length, configured, hasTextContent, textContentLength, redacted: true }, accountId: input.bundle.run.accountId });
       const latest = await this.store.getAutoReplyOutbox(input.scope, queued.record.idempotencyKey);
       if (!latest) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'coupon result readback failed');
-      const resultSummary = `卡券“${label}”已创建`;
+      const resultSummary = `卡券“${label}”已创建${hasTextContent ? `（正文已写入 ${textContentLength} 字，无需再次 coupon_update）` : ''}`;
       const continued = await this.continueAfterConfirmation({
         adminId: input.input.adminId,
         run: input.bundle.run,
         toolEvent: {
-          content: JSON.stringify({ ok: true, action: 'coupon_create', status: 'succeeded', batchId, label, purpose, itemCount: items.length, redacted: true }),
+          content: JSON.stringify({ ok: true, action: 'coupon_create', status: 'succeeded', batchId, label, purpose, itemCount: items.length, configured, hasTextContent, textContentLength, redacted: true }),
           summary: resultSummary,
         },
       });

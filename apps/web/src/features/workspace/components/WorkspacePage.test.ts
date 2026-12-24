@@ -463,4 +463,32 @@ describe('Workspace confirmation readability', () => {
     expect(html).toContain('更新商品 A 自动发货');
     expect(html).toContain('更新商品 B 自动发货');
   });
+
+  it('renders readable batchLabel and productTitle for coupon_bind without exposing raw UUIDs or a thick left accent bar', () => {
+    const run: WorkspaceRunVM = {
+      runId: 'run-bind-1', sessionId: 'session-1', accountId: 'account-1', status: 'waiting_confirmation',
+      instructionSummary: '关联卡券到商品', createdAt: '2026-12-25T02:15:00.000Z', updatedAt: '2026-12-25T02:16:00.000Z', steps: [],
+    };
+    const confirmation: WorkspaceConfirmationVM = {
+      confirmationId: 'confirmation-bind-1', runId: run.runId, stepId: 'step-bind-1', accountId: run.accountId,
+      action: 'coupon_bind', policyRef: 'workspace.coupon_bind.confirm',
+      manifest: {
+        action: 'coupon_bind',
+        batchId: '18',
+        batchLabel: '语音转文本｜本地转文字 1.0.0',
+        batchSequenceId: '18',
+        productId: '760f62f9-6646-4d90-a5fd-23299ff1665f',
+        productTitle: '视频转文字/录音转文字/语音转文字/字幕生成工具',
+        displayTitle: '卡券关联商品确认',
+        displaySummary: '准备将卡券「语音转文本｜本地转文字 1.0.0」绑定到商品「视频转文字/录音转文字/语音转文字/字幕生成工具」',
+      },
+      status: 'active', version: 1, expiresAt: '2026-12-25T02:27:00.000Z', createdAt: '2026-12-25T02:16:00.000Z', updatedAt: '2026-12-25T02:16:00.000Z',
+    };
+    const html = renderToStaticMarkup(createElement(WorkspaceConfirmationCard, { run, accountName: '陈陈cc', confirmation, actionSubmitting: false, onConfirm: vi.fn(), onCancel: vi.fn() }));
+    expect(html).toContain('语音转文本｜本地转文字 1.0.0（编号 18）');
+    expect(html).toContain('视频转文字/录音转文字/语音转文字/字幕生成工具');
+    expect(html).not.toContain('760f62f9-6646-4d90-a5fd-23299ff1665f');
+    expect(workspaceCss).not.toContain('border-left: 3px solid var(--link);');
+    expect(workspaceCss).toContain('.workspace-stop-button {');
+  });
 });

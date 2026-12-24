@@ -138,7 +138,7 @@ export class WorkspaceCommandOrchestrator {
         type: 'function',
         function: {
           name: 'workspace_prepare_write',
-          description: 'Prepare a controlled, idempotent Workspace mutation covering the entire platform. Always supply structured operation + parameters. Supported operations: product_publish, product_update, product_sync, product_knowledge_update, product_automation_update, coupon_create (supports text/data/api/image and optional items), coupon_update (parameters: { batchId, patch: { label?, purpose?, status?, metadata?: { textContent?, description?, delaySeconds?, useNoLogisticsForm?, dataContent?, apiConfig?, imageUrls? }, attachmentNames?: string[] } }; use attachmentNames with uploaded image filenames to attach user-uploaded images), coupon_enable, coupon_disable, coupon_bind, coupon_unbind, coupon_void, coupon_copy, order_deliver, order_retry, order_cancel, order_refresh, agent_settings_update, model_settings_update, account_login_recovery, message_send. Returns a confirmation plan (or NO_CHANGES if target state is already satisfied) and never executes side effects before user confirmation.',
+          description: 'Prepare a controlled, idempotent Workspace mutation covering the entire platform. Always supply structured operation + parameters. Supported operations: product_publish, product_update, product_sync, product_knowledge_update, product_automation_update (setting paidAutoDelivery.couponBatchIds automatically binds those coupon batches to the product bidirectionally—no separate coupon_bind call is needed when enabling auto-delivery), coupon_create (supports text/data/api/image and optional items; textContent passed at creation is already persisted upon confirmation), coupon_update (parameters: { batchId, patch: { label?, purpose?, status?, metadata?: { textContent?, description?, delaySeconds?, useNoLogisticsForm?, dataContent?, apiConfig?, imageUrls? }, attachmentNames?: string[] } }; use attachmentNames with uploaded image filenames to attach user-uploaded images), coupon_enable, coupon_disable, coupon_bind, coupon_unbind, coupon_void, coupon_copy, order_deliver, order_retry, order_cancel, order_refresh, agent_settings_update, model_settings_update, account_login_recovery, message_send. Returns a confirmation plan (or NO_CHANGES if target state is already satisfied) and never executes side effects before user confirmation.',
           parameters: {
             type: 'object',
             additionalProperties: false,
@@ -390,14 +390,31 @@ export class WorkspaceCommandOrchestrator {
         if (operation === 'coupon_bind' && productRef && boundIds.has(productRef)) throw new ServiceError(409, 'NO_CHANGES', 'coupon batch is already bound to this product');
         if (operation === 'coupon_unbind' && productRef && !boundIds.has(productRef)) throw new ServiceError(409, 'NO_CHANGES', 'coupon batch is not bound to this product');
       }
+      let productTitle: string | undefined;
+      if (productRef && (operation === 'coupon_bind' || operation === 'coupon_unbind')) {
+        const product = await this.deps.products.get(input.adminId, productRef);
+        if (product.accountId !== accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+        productTitle = product.title;
+      }
+      const batchLabel = existingBatch?.label?.trim() || undefined;
+      const batchSequenceId = existingBatch?.sequenceId ? String(existingBatch.sequenceId) : undefined;
+      const batchDisplay = batchLabel ? `「${batchLabel}」` : `批次 ${batchSequenceId ?? batchId}`;
       if (operation === 'coupon_update') {
         if (!patch || Object.keys(patch).length === 0) throw new ServiceError(422, 'VALIDATION_FAILED', 'coupon_update requires a non-empty patch; use coupon_bind to associate a product');
         const normalizedPatch = normalizeCouponUpdatePatch(patch, input.attachments, existingBatch?.metadata?.imageUrls);
-        const manifest = { action: operation, accountId, batchId, productId: productRef, changedFields: normalizedPatch.changedFields, imageCount: normalizedPatch.imageUrls?.length ?? 0, redacted: true };
-        return this.plan(operation, '卡券批次变更确认', `准备更新卡券批次 ${batchId}（变更字段：${normalizedPatch.changedFields.join('、')}）`, expiresAt, manifest, { action: operation, accountId, batchId, patch: normalizedPatch.executionPatch });
+        if (existingBatch && !hasEffectiveCouponUpdateChange(existingBatch, normalizedPatch.executionPatch)) {
+          throw new ServiceError(409, 'NO_CHANGES', `coupon_update does not change the current coupon batch (fields: ${normalizedPatch.changedFields.join(', ')})`);
+        }
+        const manifest = { action: operation, accountId, batchId, ...(batchLabel ? { batchLabel } : {}), ...(batchSequenceId ? { batchSequenceId } : {}), productId: productRef, ...(productTitle ? { productTitle } : {}), changedFields: normalizedPatch.changedFields, imageCount: normalizedPatch.imageUrls?.length ?? 0, redacted: true };
+        return this.plan(operation, '更新卡券确认', `准备更新卡券${batchDisplay}（变更字段：${normalizedPatch.changedFields.join('、')}）`, expiresAt, manifest, { action: operation, accountId, batchId, patch: normalizedPatch.executionPatch });
       }
-      const manifest = { action: operation, accountId, batchId, productId: productRef, changedFields: patch ? Object.keys(patch) : [], redacted: true };
-      return this.plan(operation, '卡券批次变更确认', `准备${operation === 'coupon_copy' ? '复制' : operation === 'coupon_void' ? '作废' : operation === 'coupon_enable' ? '启用' : operation === 'coupon_disable' ? '禁用' : operation === 'coupon_bind' ? '绑定' : operation === 'coupon_unbind' ? '解绑' : '更新'}卡券批次 ${batchId}`, expiresAt, manifest, { action: operation, accountId, batchId, productId: productRef, patch });
+      const manifest = { action: operation, accountId, batchId, ...(batchLabel ? { batchLabel } : {}), ...(batchSequenceId ? { batchSequenceId } : {}), productId: productRef, ...(productTitle ? { productTitle } : {}), changedFields: patch ? Object.keys(patch) : [], redacted: true };
+      const readableSummary = operation === 'coupon_bind'
+        ? `准备将卡券${batchDisplay}绑定到商品「${productTitle ?? '当前商品'}」`
+        : operation === 'coupon_unbind'
+          ? `准备将卡券${batchDisplay}与商品「${productTitle ?? '当前商品'}」解除绑定`
+          : `准备${operation === 'coupon_copy' ? '复制' : operation === 'coupon_void' ? '作废' : operation === 'coupon_enable' ? '启用' : operation === 'coupon_disable' ? '禁用' : '更新'}卡券${batchDisplay}`;
+      return this.plan(operation, operation === 'coupon_bind' ? '卡券关联商品确认' : operation === 'coupon_unbind' ? '解除卡券关联确认' : '卡券批次变更确认', readableSummary, expiresAt, manifest, { action: operation, accountId, batchId, productId: productRef, patch });
     }
     if (operation === 'order_deliver' || operation === 'order_retry' || operation === 'order_cancel') {
       const orderNo = stringParam('orderNo');
@@ -1371,6 +1388,37 @@ function normalizeCouponUpdatePatch(
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === 'object' && !Array.isArray(value); }
+
+function deepEqualValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, idx) => deepEqualValue(item, right[idx]));
+  }
+  if (isRecord(left) && isRecord(right)) {
+    const leftKeys = Object.keys(left).filter((k) => left[k] !== undefined);
+    const rightKeys = Object.keys(right).filter((k) => right[k] !== undefined);
+    if (leftKeys.length !== rightKeys.length) return false;
+    return leftKeys.every((key) => deepEqualValue(left[key], right[key]));
+  }
+  return false;
+}
+
+function hasEffectiveCouponUpdateChange(
+  existing: { label?: string; purpose?: string; status?: string; metadata?: unknown },
+  patch: Record<string, unknown>,
+): boolean {
+  if (typeof patch.label === 'string' && patch.label !== (existing.label ?? '').trim()) return true;
+  if (typeof patch.purpose === 'string' && patch.purpose !== existing.purpose) return true;
+  if (typeof patch.status === 'string' && patch.status !== existing.status) return true;
+  if (isRecord(patch.metadata)) {
+    const currentMeta = isRecord(existing.metadata) ? existing.metadata : {};
+    for (const [key, nextValue] of Object.entries(patch.metadata)) {
+      if (nextValue === undefined) continue;
+      if (!deepEqualValue(currentMeta[key], nextValue)) return true;
+    }
+  }
+  return false;
+}
 function recommendations(snapshot: DashboardSnapshot): string[] { const items: string[] = []; if (snapshot.pendingManualCount > 0) items.push('优先处理待人工队列，避免已付款订单延迟交付。'); if (snapshot.autoProcessRate < 80) items.push('检查商品交付配置与自动化规则，提升自动处理率。'); if (snapshot.health.some((item) => item.tone === 'danger' || item.tone === 'warn')) items.push('先修复账号连接或卡券配置告警，再扩大自动化范围。'); if (items.length === 0) items.push('当前指标稳定，可继续观察订单趋势并维护知识库。'); return items; }
 function formatAgentDetail(detail: { run: { id: string; status: string; stage?: string; decision?: string; failureCode?: string }; events?: Array<{ eventType: string; createdAt?: string }> }): string { const run = detail.run; const events = detail.events ?? []; return [`Run ${run.id} · 状态 ${run.status} · 阶段 ${run.stage ?? 'unknown'} · 决策 ${run.decision ?? 'unknown'}`, `事件 ${events.length} 条${events.length ? `：${events.slice(-6).map((event) => event.eventType).join('、')}` : ''}`, run.failureCode ? `失败原因：${run.failureCode}` : '当前未记录失败原因'].join('\n'); }
 function normalizePostageMode(value: unknown): ProductPostageMode {

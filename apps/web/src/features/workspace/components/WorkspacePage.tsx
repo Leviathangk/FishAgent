@@ -139,7 +139,9 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
   const showConfirmation = !isDraftMode && Boolean(currentRun?.status === 'waiting_confirmation' && state.confirmation);
   const latestOutbox = state.outbox[state.outbox.length - 1];
   const showOutbox = !isDraftMode && Boolean(currentRun && latestOutbox && (latestOutbox.status !== 'succeeded' || latestOutbox.externalOutcome === 'unknown' || Boolean(formatOutboxResult(latestOutbox.result))));
-  const taskRunning = Boolean(currentRun && isWorkspaceRunActive(currentRun.status));
+  const isWaitingConfirmation = !isDraftMode && currentRun?.status === 'waiting_confirmation';
+  const isStreamingRun = !isDraftMode && Boolean(currentRun && isWorkspaceRunActive(currentRun.status) && currentRun.status !== 'waiting_confirmation');
+  const composerBusy = state.submitting || state.actionSubmitting || state.conversationLoading;
   const hasStreamContent = messages.length > 0 || showConfirmation || showOutbox;
   const visibleMessageCount = messages.filter((message) => message.type === 'user_message' || message.type === 'final_answer').length;
   useLayoutEffect(() => {
@@ -171,7 +173,7 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
   async function submitRun(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = instruction.trim();
-    if ((!text && pendingAttachments.length === 0) || state.submitting || state.conversationLoading || taskRunning || !currentAccountId || (!isDraftMode && activeSession?.status !== 'active')) return;
+    if ((!text && pendingAttachments.length === 0) || composerBusy || !currentAccountId || (!isDraftMode && activeSession?.status !== 'active')) return;
     const composedInstruction = await buildWorkspaceInstruction(text, pendingAttachments);
     const attachmentPayloads = await buildWorkspaceAttachmentPayloads(pendingAttachments);
     let sessionId = activeSession?.id;
@@ -181,7 +183,9 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
       sessionId = created.id;
       setDraftMode(false);
     }
-    const run = await controller.startRun(composedInstruction, sessionId, attachmentPayloads);
+    const run = !isDraftMode && (isStreamingRun || isWaitingConfirmation)
+      ? await controller.interruptAndStartRun(composedInstruction, sessionId, attachmentPayloads)
+      : await controller.startRun(composedInstruction, sessionId, attachmentPayloads);
     if (run) {
       setInstruction('');
       setPendingAttachments((previous) => { previous.forEach((attachment) => URL.revokeObjectURL(attachment.url)); return []; });
@@ -242,14 +246,15 @@ export function WorkspacePage({ api }: WorkspacePageProps) {
                   </div>
                 </div>
                 <div className="workspace-composer-editor">
-                  <textarea ref={instructionRef} value={instruction} onChange={(event) => { setInstruction(event.target.value); resizeComposerTextarea(event.currentTarget); }} onPaste={(event) => { const images = clipboardImageFiles(event.clipboardData); if (images.length === 0) return; event.preventDefault(); addAttachments(images); }} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} maxLength={4000} disabled={(!isDraftMode && (!activeSession || activeSession.status !== 'active')) || state.submitting || state.conversationLoading || taskRunning} placeholder="给 Agent 发消息…" aria-label="Run 指令" />
+                  <textarea ref={instructionRef} value={instruction} onChange={(event) => { setInstruction(event.target.value); resizeComposerTextarea(event.currentTarget); }} onPaste={(event) => { const images = clipboardImageFiles(event.clipboardData); if (images.length === 0) return; event.preventDefault(); addAttachments(images); }} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} maxLength={4000} disabled={(!isDraftMode && (!activeSession || activeSession.status !== 'active')) || composerBusy} placeholder={isWaitingConfirmation ? '输入补充或纠偏指令（发送后将取消当前待确认卡并按新指示继续）…' : isStreamingRun ? '输入纠偏或追加指令（发送后将中止当前步骤并按新指示继续）…' : '给 Agent 发消息…'} aria-label="Run 指令" />
                 </div>
                 <div className="workspace-composer-foot">
                   <div className="workspace-composer-shortcuts">
-                    <span>按 Enter 发送 · Shift + Enter 换行</span>
+                    <span>{isWaitingConfirmation ? '可直接确认上方卡片，或输入消息纠偏 · Shift + Enter 换行' : isStreamingRun ? '运行中可随时发消息纠偏 · Shift + Enter 换行' : '按 Enter 发送 · Shift + Enter 换行'}</span>
                   </div>
                   <div className="workspace-composer-meta">
-                    <WorkspaceSendButton submitting={state.submitting || taskRunning} cancellable={taskRunning} onCancel={cancelCurrentRun} disabled={(!instruction.trim() && pendingAttachments.length === 0) || (!isDraftMode && (!activeSession || activeSession.status !== 'active')) || state.submitting || state.conversationLoading} />
+                    {isStreamingRun && <button type="button" className="workspace-stop-button" aria-label="停止当前任务" title="停止当前任务" disabled={state.actionSubmitting} onClick={cancelCurrentRun}><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" /></svg><span>停止</span></button>}
+                    <WorkspaceSendButton submitting={state.submitting} disabled={(!instruction.trim() && pendingAttachments.length === 0) || (!isDraftMode && (!activeSession || activeSession.status !== 'active')) || composerBusy} />
                   </div>
                 </div>
               </Form>{attachmentPreviewUrl && <div className="workspace-image-lightbox" role="dialog" aria-modal="true" aria-label="图片预览" onClick={() => setAttachmentPreviewUrl(null)}><div className="workspace-lightbox-content" onClick={(event) => event.stopPropagation()}><button className="workspace-lightbox-close" type="button" aria-label="关闭图片预览" onClick={() => setAttachmentPreviewUrl(null)}>×</button><img src={attachmentPreviewUrl} alt="待发送图片大图预览" /></div></div>}</section>
@@ -515,17 +520,22 @@ function buildReadableConfirmationRows(action: WorkspaceConfirmationVM['action']
     return rows;
   }
   if (action.startsWith('coupon_')) {
+    const batchLabel = textValue(manifest.batchLabel);
+    const batchSeq = textValue(manifest.batchSequenceId);
     const batchId = textValue(manifest.batchId);
-    const shortBatchId = batchId && batchId.length > 16 ? `${batchId.slice(0, 8)}…${batchId.slice(-4)}` : batchId;
-    const rows: Array<[string, string]> = [['操作类型', couponActionLabel(action)], ['卡券批次', shortBatchId ?? '当前卡券批次']];
+    const shortBatchRef = batchSeq ?? (batchId && batchId.length > 16 ? `${batchId.slice(0, 8)}…${batchId.slice(-4)}` : batchId);
+    const couponDisplay = batchLabel ? `${batchLabel}${shortBatchRef ? `（编号 ${shortBatchRef}）` : ''}` : (shortBatchRef ? `卡券批次 ${shortBatchRef}` : '当前卡券');
+    const rows: Array<[string, string]> = [['操作类型', couponActionLabel(action)], ['目标卡券', couponDisplay]];
     if (fields?.length) {
       const labels = fields.map((value) => couponFieldLabel(String(value)));
       const imageCount = typeof manifest.imageCount === 'number' && manifest.imageCount > 0 ? manifest.imageCount : 0;
       const formatted = labels.map((label) => (label === '图片配置' && imageCount > 0 ? `图片配置（${imageCount} 张）` : label));
       rows.push(['变更内容', formatted.join('、')]);
     }
+    const productTitle = textValue(manifest.productTitle);
     const productId = textValue(manifest.productId);
-    if (productId) rows.push(['关联商品', productId]);
+    if (productTitle) rows.push(['关联商品', productTitle]);
+    else if (productId) rows.push(['关联商品', '当前目标商品']);
     return rows;
   }
   if (action === 'model_settings_update') return [['服务商', textValue(manifest.provider) ?? '当前配置'], ['模型', textValue(manifest.model) ?? '未指定'], ['角色', textValue(manifest.role) ?? 'primary']];

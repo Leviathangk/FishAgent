@@ -464,3 +464,46 @@ test('Wire compression preserves multi-line NDJSON pi_skill_exec content and onl
   assert.equal('content' in parsedWire, false, 'exact single-JSON duplicate should still be omitted to save tokens');
   assert.equal(singleWire.includes('https://example.test/s/abc'), true);
 });
+
+test('coupon_update deep NO_CHANGES prevents duplicate textContent confirmation without leaking plaintext, and coupon_bind resolves readable batchLabel/productTitle with strict account isolation', async () => {
+  const f = await createFixture();
+  const baseInput = { adminId: f.admin.id, accountId: f.account.id, instruction: '更新卡券', requestId: 'req-cu', traceId: 'trc-cu' };
+
+  // Identical textContent -> NO_CHANGES, and plaintext must never appear in response
+  const sameContent = await f.commands.executeModelTool('workspace_prepare_write', {
+    operation: 'coupon_update',
+    parameters: { batchId: f.coupon.id, patch: { metadata: { textContent: 'https://example.com/secret-share-content-12345' } } },
+  }, baseInput);
+  assert.equal(sameContent.kind, 'read');
+  assert.equal((sameContent.data as Record<string, unknown>).noChanges, true);
+  assert.equal(JSON.stringify(sameContent).includes('secret-share-content-12345'), false, 'NO_CHANGES must not leak coupon plaintext');
+
+  // Modified textContent -> write_plan with readable batchLabel
+  const diffContent = await f.commands.executeModelTool('workspace_prepare_write', {
+    operation: 'coupon_update',
+    parameters: { batchId: f.coupon.id, patch: { metadata: { textContent: 'https://example.com/updated-share-99999' } } },
+  }, baseInput);
+  assert.equal(diffContent.kind, 'write_plan');
+  assert.equal(diffContent.plan?.manifest.batchLabel, '语音转文本');
+  assert.equal(JSON.stringify(diffContent.plan?.manifest).includes('updated-share-99999'), false, 'confirmation manifest must not expose plaintext textContent');
+  assert.equal(diffContent.content.includes('updated-share-99999'), false, 'tool text summary must not expose plaintext textContent');
+
+  // coupon_bind -> manifest carries readable batchLabel & productTitle
+  const bindPlan = await f.commands.executeModelTool('workspace_prepare_write', {
+    operation: 'coupon_bind',
+    parameters: { batchId: f.coupon.id, productId: f.productA.id },
+  }, baseInput);
+  assert.equal(bindPlan.kind, 'write_plan');
+  assert.equal(bindPlan.plan?.manifest.batchLabel, '语音转文本');
+  assert.equal(bindPlan.plan?.manifest.productTitle, '语音转文字工具 A');
+  assert.equal(bindPlan.plan?.summary.includes('语音转文字工具 A'), true);
+
+  // Cross-account coupon_bind must fail closed with 403 FORBIDDEN
+  await assert.rejects(
+    () => f.commands.executeModelTool('workspace_prepare_write', {
+      operation: 'coupon_bind',
+      parameters: { batchId: f.coupon.id, productId: f.otherProduct.id },
+    }, baseInput),
+    (err: unknown) => (err as { statusCode?: number; code?: string })?.statusCode === 403 && (err as { code?: string })?.code === 'FORBIDDEN',
+  );
+});

@@ -552,7 +552,10 @@ export function buildWorkspaceCheckpoint(events: RunEventRecord[]): string | und
       facts.set(`failed:${tool}`, `${tool} 上次失败：${String(result?.code ?? 'TOOL_FAILED')}；${String(result?.message ?? payload.summary ?? '').slice(0, 220)}。需要修正参数或改用合适工具。`);
     }
     if (event.eventType === 'workspace.coupon.created' && payload.status === 'succeeded') {
-      facts.set('confirmed:coupon_create', `已确认并创建卡券：batchId=${String(payload.batchId ?? '')}，label=${String(payload.label ?? '')}。不要再次创建该卡券。`);
+      const configuredNote = payload.configured === true
+        ? (typeof payload.textContentLength === 'number' && payload.textContentLength > 0 ? `，正文已完整写入（${payload.textContentLength} 字，已脱敏），无需再次更新` : '，内容已配置完成')
+        : '';
+      facts.set('confirmed:coupon_create', `已确认并创建卡券：batchId=${String(payload.batchId ?? '')}，label=${String(payload.label ?? '')}${configuredNote}。不要再次创建该卡券。`);
     }
     if (event.eventType === 'workspace.command.completed' && payload.status === 'succeeded') {
       const action = String(payload.action ?? 'write');
