@@ -527,12 +527,19 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
       console.warn(JSON.stringify({ component: 'xianyu-mtop', event: 'external_failure', adminId, accountId, api, errorCode, accountInvalid, message: message?.slice(0, 160) }));
       await markXianyuAccountFailure(store, adminId, accountId, { errorCode, message, accountInvalid, source: api, recoveryRequest, expected: credential as import('./domain.js').CredentialRecord | undefined });
       if (classifyXianyuFailure({ errorCode, message, accountInvalid }).kind === 'verification_required') {
+        if (api === 'mtop.taobao.idlemessage.pc.user.query') {
+          xianyuIm.pauseChatUserInfoLookup(adminId, accountId, (credential as import('./domain.js').CredentialRecord | undefined)?.generation);
+        }
         xianyuIm.requestVerificationRecovery(adminId, accountId, api);
         await verificationRecoveryBridge?.publish({ adminId, accountId, source: api });
       }
     },
     onSuccess: async ({ adminId, accountId, api, startedAt }) => {
       if (api === 'mtop.taobao.idlemessage.pc.login.token') return; // IM registration plus a fresh platform heartbeat owns this source.
+      if (api === 'mtop.taobao.idlemessage.pc.user.query') {
+        const credential = await store.getCredential(adminId, accountId);
+        xianyuIm.clearChatUserInfoPause(adminId, accountId, credential?.generation);
+      }
       const account = await store.getAccount(adminId, accountId);
       if (account?.riskEpisode) await store.clearAccountRisk({ adminId, accountId, episode: account.riskEpisode, source: api, startedAt });
       if (account) await store.clearAccountDegraded({ adminId, accountId, source: api, startedAt });

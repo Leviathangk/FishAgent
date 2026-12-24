@@ -1,7 +1,7 @@
 import { AccountConnectionBadge, AccountStatusBadge } from './AccountStatusBadge';
 import { accountStatusDescription, autoReplyLabel } from '../presentation';
 import type { AccountVM } from '../types';
-import { VerificationAccountActions } from '../../verification/VerificationProvider';
+import { VerificationAccountActions, useVerification } from '../../verification/VerificationProvider';
 
 export function AccountTable({ accounts, activeAccountId, page, total, totalPages, onPageChange, onReauthorize, onSwitch, onDelete, onConfigureProxy }: {
   accounts: AccountVM[];
@@ -15,6 +15,7 @@ export function AccountTable({ accounts, activeAccountId, page, total, totalPage
   onDelete: (account: AccountVM) => void;
   onConfigureProxy?: (account: AccountVM) => void;
 }) {
+  const verification = useVerification();
   const pageItems = getPageItems(page, totalPages);
   return <div className="accounts-domain-table-region">
     <div className="accounts-domain-table-scroll">
@@ -42,7 +43,7 @@ export function AccountTable({ accounts, activeAccountId, page, total, totalPage
                 <small>{account.remark || account.sellerRef}</small>
               </span>
             </div>
-            <span role="cell" className="accounts-domain-health"><AccountStatusBadge status={account.status} riskCode={account.riskCode} /><small>{accountStatusDescription(account)}</small></span>
+            <span role="cell" className="accounts-domain-health"><AccountStatusBadge status={account.status} riskCode={account.riskCode} /><small>{accountStatusDescription(account, { verificationAvailability: verification?.availability })}</small></span>
             <span role="cell" className="accounts-domain-connection">
               <AccountConnectionBadge status={account.connection.status} />
               {(account.proxy?.mode === 'proxy' || account.proxy?.mode === 'tailscale_exit_node') && (
