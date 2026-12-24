@@ -47,6 +47,11 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Enforce Workspace zero-hardcoding and Plan I/O guardrails
+        run: |
+          npm run test:workspace-no-hardcoding
+          npm run test:workspace-plan-io
+
       - name: Run unit and smoke tests
         run: npm test
 

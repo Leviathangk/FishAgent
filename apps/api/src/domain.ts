@@ -1368,6 +1368,7 @@ export type WorkspaceConfirmationStatus = 'active' | 'confirmed' | 'expired' | '
 export type WorkspaceActionKind =
   | 'product_publish'
   | 'product_update'
+  | 'product_sync'
   | 'coupon_create'
   | 'agent_settings_update'
   | 'product_knowledge_update'
@@ -1382,7 +1383,10 @@ export type WorkspaceActionKind =
   | 'model_settings_update'
   | 'order_deliver'
   | 'order_retry'
-  | 'order_cancel';
+  | 'order_cancel'
+  | 'order_refresh'
+  | 'account_login_recovery'
+  | 'message_send';
 
 export interface AgentSessionRecord {
   id: string;

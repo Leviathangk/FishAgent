@@ -152,17 +152,26 @@ export function buildWorkspaceRuntimeHistory(messages: WorkspaceMessageRecord[],
     .filter((message) => {
       // Current-run tool results are reconstructed from durable events below.
       if (message.runId === run.id) return false;
-      if (message.type !== 'user_message' && message.type !== 'final_answer') return false;
+      if (message.type !== 'user_message' && message.type !== 'final_answer' && message.type !== 'tool_event') return false;
       if (currentRunStartSequence !== undefined) return message.sequence < currentRunStartSequence;
       const messageCreatedAt = Date.parse(message.createdAt);
       const runCreatedAt = Date.parse(run.createdAt);
       return !Number.isFinite(runCreatedAt) || !Number.isFinite(messageCreatedAt) || messageCreatedAt <= runCreatedAt;
     })
-    .slice(-12)
-    .map((message) => ({
-      role: message.type === 'user_message' ? 'user' as const : 'assistant' as const,
-      content: `[${message.type}] ${message.content.slice(0, 1_000)}`,
-    }));
+    .slice(-24)
+    .map((message) => {
+      if (message.type === 'tool_event') {
+        const trimmed = message.content.trim();
+        const concise = trimmed.startsWith('{')
+          ? `${message.summary ?? '工具结果'}（${trimmed.slice(0, 600)}）`
+          : trimmed.slice(0, 1_200);
+        return { role: 'assistant' as const, content: `[session_tool_fact] ${concise}` };
+      }
+      return {
+        role: message.type === 'user_message' ? 'user' as const : 'assistant' as const,
+        content: message.content.slice(0, 2_400),
+      };
+    });
   const checkpoint = buildWorkspaceCheckpoint(events);
   if (checkpoint) history.push({ role: 'assistant', content: checkpoint });
   else {
@@ -350,14 +359,19 @@ export class WorkspaceService {
   async createSession(input: { adminId: string; accountId: string; title: string; summary?: string; instruction?: string; requestId: string; traceId: string }): Promise<WorkspaceSessionView> {
     await this.assertActorAccess?.(input.adminId);
     if (!input.accountId.trim()) throw new ServiceError(422, 'VALIDATION_FAILED', 'accountId is required');
-    const fallbackTitle = input.title.trim() || '新工作区会话';
+    const requestedTitle = input.title.trim();
+    const initialTitle = requestedTitle || '新工作区会话';
+    const derivedFallbackTitle = deriveInstructionTitle(input.instruction) ?? initialTitle;
+    const fallbackTitle = !requestedTitle || requestedTitle === '新会话' || requestedTitle === '新工作区会话'
+      ? derivedFallbackTitle
+      : requestedTitle;
     try {
-      const session = await this.store.createAgentSession({ adminId: input.adminId, accountId: input.accountId, title: fallbackTitle, summary: input.summary?.trim() || undefined });
+      const session = await this.store.createAgentSession({ adminId: input.adminId, accountId: input.accountId, title: initialTitle, summary: input.summary?.trim() || undefined });
       this.pendingTitleSessionIds.add(session.id);
       await this.audit({ actorId: input.adminId, action: 'workspace.session.created', targetRef: session.id, requestId: input.requestId, traceId: input.traceId, payload: { title: session.title }, accountId: session.accountId });
       void (this.resolveTitleModelClient ? this.resolveTitleModelClient(input.adminId, input.accountId) : Promise.resolve(this.titleModelClient)).then((client) => summarizeWorkspaceSessionTitle(client, input.instruction, fallbackTitle))
         .then(async (title) => {
-          if (title === fallbackTitle) return;
+          if (title === initialTitle) return;
           await this.store.updateAgentSessionTitle(input.adminId, session.id, title);
         })
         .catch(() => {
@@ -475,9 +489,23 @@ export class WorkspaceService {
     await this.assertActorAccess?.(input.adminId);
     const bundle = await this.store.getRun(input.adminId, input.runId);
     if (!bundle) throw new ServiceError(404, 'NOT_FOUND', 'run not found');
-    if (bundle.run.status !== 'waiting_confirmation') throw new ServiceError(409, 'CONFLICT', 'run is not waiting for confirmation');
     const current = await this.store.getWorkspaceConfirmation(input.adminId, input.runId);
     if (!current) throw new ServiceError(404, 'NOT_FOUND', 'confirmation not found');
+    const scope = this.executionScope(input.adminId, bundle.run.accountId);
+    const idempotencyKey = `workspace-confirm:${current.id}`;
+    // Layer 4 idempotency: same-trace retry of an already-completed confirmation returns the existing outbox idempotently;
+    // a distinct replay request falls through to fail-closed 409 CONFLICT without re-executing the mutation.
+    if (current.status === 'confirmed') {
+      const existingOutbox = await this.store.getAutoReplyOutbox(scope, idempotencyKey);
+      if (existingOutbox && existingOutbox.traceId === input.traceId && (existingOutbox.status === 'succeeded' || existingOutbox.externalOutcome === 'known_success')) {
+        return {
+          run: this.toRunView(bundle.run, bundle.steps),
+          confirmation: this.toConfirmationView(current),
+          outbox: this.toOutboxView(existingOutbox, bundle.run.id),
+        };
+      }
+    }
+    if (bundle.run.status !== 'waiting_confirmation') throw new ServiceError(409, 'CONFLICT', 'run is not waiting for confirmation');
     if (current.status !== 'active') throw new ServiceError(409, 'CONFLICT', 'confirmation is no longer active', { status: current.status });
     if (current.action === 'agent_settings_update') {
       if (!this.agentSettings) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'agent settings service unavailable');
@@ -493,7 +521,6 @@ export class WorkspaceService {
     if (!step) throw new ServiceError(409, 'CONFLICT', 'confirmation step not found');
     const run = await this.store.updateRun(input.runId, { status: 'executing', resultSummary: confirmation.action === 'coupon_create' ? '管理员已确认，正在写入卡券域' : confirmation.action === 'agent_settings_update' ? '管理员已确认，正在写入 Agent 配置' : '管理员已确认，已进入外部执行队列' });
     await this.store.updateRunStep(step.id, { status: 'executing', outputSummary: confirmation.action === 'coupon_create' ? '已通过管理员确认，正在创建卡券批次' : confirmation.action === 'agent_settings_update' ? '已通过管理员确认，正在更新 Agent 配置' : '已通过管理员确认，等待 Outbox Worker' });
-    const scope = this.executionScope(input.adminId, bundle.run.accountId);
     if (confirmation.action === 'agent_settings_update') {
       return this.confirmAgentSettingsUpdate({ input, bundle, step, confirmation, scope, run: run!, requestId: input.requestId, traceId: input.traceId });
     }
@@ -512,7 +539,19 @@ export class WorkspaceService {
 
   private async confirmCommand(input: { input: { adminId: string; runId: string; requestId: string; traceId: string }; bundle: { run: RunRecord; steps: StepRecord[] }; step: StepRecord; confirmation: WorkspaceConfirmationRecord; scope: string; run: RunRecord; requestId: string; traceId: string }): Promise<{ run: WorkspaceRunView; confirmation: WorkspaceConfirmationView; outbox: WorkspaceOutboxView }> {
     if (!this.commands) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'workspace command orchestrator unavailable');
+    const idempotencyKey = `workspace-confirm:${input.confirmation.id}`;
+    const existingOutbox = await this.store.getAutoReplyOutbox(input.scope, idempotencyKey);
+    if (existingOutbox && (existingOutbox.status === 'succeeded' || existingOutbox.externalOutcome === 'known_success')) {
+      const latestBundle = await this.store.getRun(input.input.adminId, input.input.runId);
+      return { run: this.toRunView(latestBundle?.run ?? input.run, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(existingOutbox, input.bundle.run.id) };
+    }
+    let claimedOutboxId: string | undefined;
+    const workerId = `workspace-local-command:${input.bundle.run.id}`;
     try {
+      const queued = await this.store.enqueueAutoReplyOutbox({ scope: input.scope, aggregateType: 'workspace_run', aggregateId: input.bundle.run.id, operation: input.confirmation.action, idempotencyKey, payload: { ...input.confirmation.manifest }, traceId: input.traceId });
+      const claimed = await this.store.claimAutoReplyOutbox({ scope: input.scope, workerId, limit: 1, leaseMs: 60_000, id: queued.record.id });
+      if (!claimed[0]) throw new ServiceError(409, 'CONFLICT', 'workspace command outbox already claimed');
+      claimedOutboxId = queued.record.id;
       const plan = {
         kind: input.confirmation.action as never,
         action: input.confirmation.action as never,
@@ -525,14 +564,12 @@ export class WorkspaceService {
         executionPlan: input.confirmation.executionPlan,
       };
       const result = await this.commands.confirm({ plan, run: input.bundle.run, step: input.step, adminId: input.input.adminId, requestId: input.requestId, traceId: input.traceId });
-      const queued = await this.store.enqueueAutoReplyOutbox({ scope: input.scope, aggregateType: 'workspace_run', aggregateId: input.bundle.run.id, operation: input.confirmation.action, idempotencyKey: `workspace-confirm:${input.confirmation.id}`, payload: { ...input.confirmation.manifest, result: result.data ?? {} }, traceId: input.traceId });
-      const workerId = `workspace-local-command:${input.bundle.run.id}`;
-      const claimed = await this.store.claimAutoReplyOutbox({ scope: input.scope, workerId, limit: 1, leaseMs: 60_000, id: queued.record.id });
-      if (!claimed[0] || !(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: input.confirmation.action }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'workspace command outbox completion failed');
+      if (!(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: input.confirmation.action }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'workspace command outbox completion failed');
       await this.audit({ actorId: input.input.adminId, action: `workspace.${input.confirmation.action}.completed`, targetRef: input.confirmation.id, requestId: input.requestId, traceId: input.traceId, payload: { action: input.confirmation.action, outboxId: queued.record.id, result: result.data ?? {} }, accountId: input.bundle.run.accountId });
       const latest = await this.store.getAutoReplyOutbox(input.scope, queued.record.idempotencyKey);
       if (!latest) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'workspace command result readback failed');
-      const completionPayload = { action: input.confirmation.action, status: 'succeeded', messageType: 'tool_event' as const, content: result.outputSummary, summary: result.resultSummary, outboxId: queued.record.id, result: result.data ?? {} };
+      const mutationFingerprint = typeof input.confirmation.manifest.mutationFingerprint === 'string' ? input.confirmation.manifest.mutationFingerprint : undefined;
+      const completionPayload = { action: input.confirmation.action, status: 'succeeded', messageType: 'tool_event' as const, content: result.outputSummary, summary: result.resultSummary, outboxId: queued.record.id, result: result.data ?? {}, ...(mutationFingerprint ? { mutationFingerprint } : {}) };
       await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.command.completed', payload: completionPayload });
       const continued = await this.continueAfterConfirmation({
         adminId: input.input.adminId,
@@ -545,7 +582,7 @@ export class WorkspaceService {
       if (continued) {
         const continuedBundle = await this.store.getRun(input.input.adminId, input.input.runId);
         if (!continuedBundle) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'workspace continuation reload failed');
-        return { run: this.toRunView(continuedBundle.run, continuedBundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(latest, input.bundle.run.id) };
+        return { run: this.toRunView(continuedBundle.run, continuedBundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(latest, input.bundle.run.id, result.data) };
       }
       const finishedAt = new Date().toISOString();
       const updatedRun = await this.store.updateRun(input.bundle.run.id, { status: 'succeeded', finishedAt, resultSummary: result.resultSummary });
@@ -554,11 +591,17 @@ export class WorkspaceService {
       await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.command.completed', payload: { action: input.confirmation.action, status: 'succeeded', messageType: 'final_answer', content: result.outputSummary, summary: result.resultSummary, outboxId: queued.record.id, result: result.data ?? {} } });
       const latestBundle = await this.store.getRun(input.input.adminId, input.input.runId);
       if (!updatedRun) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'workspace command result writeback failed');
-      return { run: this.toRunView(updatedRun, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(latest, input.bundle.run.id) };
+      return { run: this.toRunView(updatedRun, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(latest, input.bundle.run.id, result.data) };
     } catch (error) {
+      const errorCode = error instanceof ServiceError ? error.code : 'WORKSPACE_COMMAND_FAILED';
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      console.error(`[workspace] confirmCommand failed action=${input.confirmation.action} runId=${input.bundle.run.id} code=${errorCode}: ${errorMessage}`);
+      if (claimedOutboxId) {
+        await this.store.retryAutoReplyOutbox({ id: claimedOutboxId, workerId, errorCode, errorDigest: errorMessage.slice(0, 240) || errorCode, availableAt: new Date().toISOString() }).catch(() => undefined);
+      }
       const finishedAt = new Date().toISOString();
-      await this.store.updateRun(input.bundle.run.id, { status: 'failed', finishedAt, errorCode: error instanceof ServiceError ? error.code : 'WORKSPACE_COMMAND_FAILED', resultSummary: 'Workspace 动作执行失败，请查看错误并重试' });
-      await this.store.updateRunStep(input.step.id, { status: 'failed', finishedAt, errorCode: error instanceof ServiceError ? error.code : 'WORKSPACE_COMMAND_FAILED', outputSummary: 'Workspace 动作执行失败' });
+      await this.store.updateRun(input.bundle.run.id, { status: 'failed', finishedAt, errorCode, resultSummary: 'Workspace 动作执行失败，请查看错误并重试' });
+      await this.store.updateRunStep(input.step.id, { status: 'failed', finishedAt, errorCode, outputSummary: 'Workspace 动作执行失败' });
       throw error;
     }
   }
@@ -572,17 +615,27 @@ export class WorkspaceService {
     const metadata = execution.metadata && typeof execution.metadata === 'object' && !Array.isArray(execution.metadata) ? execution.metadata as never : undefined;
     const items = Array.isArray(execution.items) ? execution.items.filter((item): item is string => typeof item === 'string') : [];
     if (!label || !purpose || !metadata) throw new ServiceError(422, 'VALIDATION_FAILED', '新增卡券执行计划缺少结构化参数');
+    const idempotencyKey = `workspace-confirm:${input.confirmation.id}`;
+    const existingOutbox = await this.store.getAutoReplyOutbox(input.scope, idempotencyKey);
+    if (existingOutbox && (existingOutbox.status === 'succeeded' || existingOutbox.externalOutcome === 'known_success')) {
+      const latestBundle = await this.store.getRun(input.input.adminId, input.input.runId);
+      return { run: this.toRunView(latestBundle?.run ?? input.run, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(existingOutbox, input.bundle.run.id) };
+    }
+    let claimedOutboxId: string | undefined;
+    const workerId = `workspace-local-coupon:${input.bundle.run.id}`;
     try {
+      const queued = await this.store.enqueueAutoReplyOutbox({ scope: input.scope, aggregateType: 'workspace_run', aggregateId: input.bundle.run.id, operation: 'coupon_create', idempotencyKey, payload: { ...input.confirmation.manifest }, traceId: input.traceId });
+      const claimed = await this.store.claimAutoReplyOutbox({ scope: input.scope, workerId, limit: 1, leaseMs: 60_000, id: queued.record.id });
+      if (!claimed[0]) throw new ServiceError(409, 'CONFLICT', 'coupon outbox already claimed');
+      claimedOutboxId = queued.record.id;
       const created = await this.coupons.create({ adminId: input.input.adminId, accountId: input.bundle.run.accountId, label, purpose, metadata, requestId: input.requestId, traceId: input.traceId });
       if (items.length > 0) {
         await this.coupons.importItems({ adminId: input.input.adminId, batchId: String((created as Record<string, unknown>).batchId ?? ''), contents: items, requestId: input.requestId, traceId: input.traceId });
       }
       const batchId = String((created as Record<string, unknown>).batchId ?? '');
-      const queued = await this.store.enqueueAutoReplyOutbox({ scope: input.scope, aggregateType: 'workspace_run', aggregateId: input.bundle.run.id, operation: 'coupon_create', idempotencyKey: `workspace-confirm:${input.confirmation.id}`, payload: { ...input.confirmation.manifest, batchId }, traceId: input.traceId });
-      const workerId = `workspace-local-coupon:${input.bundle.run.id}`;
-      const claimed = await this.store.claimAutoReplyOutbox({ scope: input.scope, workerId, limit: 1, leaseMs: 60_000, id: queued.record.id });
-      if (!claimed[0] || !(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: batchId }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'coupon outbox completion failed');
-      await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.coupon.created', payload: { status: 'succeeded', batchId, label, purpose, itemCount: items.length, redacted: true } });
+      if (!(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: batchId }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'coupon outbox completion failed');
+      const mutationFingerprint = typeof input.confirmation.manifest.mutationFingerprint === 'string' ? input.confirmation.manifest.mutationFingerprint : undefined;
+      await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.coupon.created', payload: { status: 'succeeded', batchId, label, purpose, itemCount: items.length, redacted: true, ...(mutationFingerprint ? { mutationFingerprint } : {}) } });
       await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.outbox.completed', payload: { outboxId: queued.record.id, status: 'succeeded', operation: 'coupon_create', externalOutcome: 'known_success' } });
       await this.audit({ actorId: input.input.adminId, action: 'workspace.coupon.created', targetRef: batchId, requestId: input.requestId, traceId: input.traceId, payload: { purpose, itemCount: items.length, redacted: true }, accountId: input.bundle.run.accountId });
       const latest = await this.store.getAutoReplyOutbox(input.scope, queued.record.idempotencyKey);
@@ -609,9 +662,13 @@ export class WorkspaceService {
       const latestBundle = await this.store.getRun(input.input.adminId, input.input.runId);
       return { run: this.toRunView(updatedRun, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(latest, input.bundle.run.id) };
     } catch (error) {
+      const errorCode = error instanceof ServiceError ? error.code : 'COUPON_CREATE_FAILED';
+      if (claimedOutboxId) {
+        await this.store.retryAutoReplyOutbox({ id: claimedOutboxId, workerId, errorCode, errorDigest: errorCode, availableAt: new Date().toISOString() }).catch(() => undefined);
+      }
       const finishedAt = new Date().toISOString();
-      await this.store.updateRun(input.bundle.run.id, { status: 'failed', finishedAt, errorCode: error instanceof ServiceError ? error.code : 'COUPON_CREATE_FAILED', resultSummary: '卡券创建失败，需要人工检查' });
-      await this.store.updateRunStep(input.step.id, { status: 'failed', finishedAt, errorCode: error instanceof ServiceError ? error.code : 'COUPON_CREATE_FAILED', outputSummary: '卡券创建失败，需要人工检查' });
+      await this.store.updateRun(input.bundle.run.id, { status: 'failed', finishedAt, errorCode, resultSummary: '卡券创建失败，需要人工检查' });
+      await this.store.updateRunStep(input.step.id, { status: 'failed', finishedAt, errorCode, outputSummary: '卡券创建失败，需要人工检查' });
       throw error;
     }
   }
@@ -622,14 +679,24 @@ export class WorkspaceService {
     const execution = input.confirmation.executionPlan;
     const patch = execution.patch && typeof execution.patch === 'object' && !Array.isArray(execution.patch) ? execution.patch as never : undefined;
     if (!patch) throw new ServiceError(422, 'VALIDATION_FAILED', 'Agent 配置执行计划缺少结构化参数');
+    const idempotencyKey = `workspace-confirm:${input.confirmation.id}`;
+    const existingOutbox = await this.store.getAutoReplyOutbox(input.scope, idempotencyKey);
+    if (existingOutbox && (existingOutbox.status === 'succeeded' || existingOutbox.externalOutcome === 'known_success')) {
+      const latestBundle = await this.store.getRun(input.input.adminId, input.input.runId);
+      return { run: this.toRunView(latestBundle?.run ?? input.run, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(existingOutbox, input.bundle.run.id) };
+    }
+    let claimedOutboxId: string | undefined;
+    const workerId = `workspace-local-agent-settings:${input.bundle.run.id}`;
     try {
+      const queued = await this.store.enqueueAutoReplyOutbox({ scope: input.scope, aggregateType: 'workspace_run', aggregateId: input.bundle.run.id, operation: 'agent_settings_update', idempotencyKey, payload: { ...input.confirmation.manifest }, traceId: input.traceId });
+      const claimed = await this.store.claimAutoReplyOutbox({ scope: input.scope, workerId, limit: 1, leaseMs: 60_000, id: queued.record.id });
+      if (!claimed[0]) throw new ServiceError(409, 'CONFLICT', 'agent settings outbox already claimed');
+      claimedOutboxId = queued.record.id;
       const expectedVersion = Number(execution.expectedVersion ?? input.confirmation.manifest.expectedVersion ?? 0);
       const updated = await this.agentSettings.update({ adminId: input.input.adminId, accountId: input.bundle.run.accountId, expectedVersion, patch, requestId: input.requestId, traceId: input.traceId });
-      const queued = await this.store.enqueueAutoReplyOutbox({ scope: input.scope, aggregateType: 'workspace_run', aggregateId: input.bundle.run.id, operation: 'agent_settings_update', idempotencyKey: `workspace-confirm:${input.confirmation.id}`, payload: { ...input.confirmation.manifest, configVersion: updated.configVersion }, traceId: input.traceId });
-      const workerId = `workspace-local-agent-settings:${input.bundle.run.id}`;
-      const claimed = await this.store.claimAutoReplyOutbox({ scope: input.scope, workerId, limit: 1, leaseMs: 60_000, id: queued.record.id });
-      if (!claimed[0] || !(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: `${input.bundle.run.accountId}:v${updated.configVersion}` }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'agent settings outbox completion failed');
-      await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.agent_settings.updated', payload: { status: 'succeeded', configVersion: updated.configVersion, changedFields: Object.keys(patch), redacted: true } });
+      if (!(await this.store.completeAutoReplyOutbox({ id: queued.record.id, workerId, externalOutcome: 'known_success', externalMessageRef: `${input.bundle.run.accountId}:v${updated.configVersion}` }))) throw new ServiceError(500, 'WORKSPACE_STORE_ERROR', 'agent settings outbox completion failed');
+      const mutationFingerprint = typeof input.confirmation.manifest.mutationFingerprint === 'string' ? input.confirmation.manifest.mutationFingerprint : undefined;
+      await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.agent_settings.updated', payload: { status: 'succeeded', configVersion: updated.configVersion, changedFields: Object.keys(patch), redacted: true, ...(mutationFingerprint ? { mutationFingerprint } : {}) } });
       await this.store.appendRunEvent({ runId: input.input.runId, eventType: 'workspace.outbox.completed', payload: { outboxId: queued.record.id, status: 'succeeded', operation: 'agent_settings_update', externalOutcome: 'known_success' } });
       await this.audit({ actorId: input.input.adminId, action: 'workspace.agent_settings.updated', targetRef: `${input.bundle.run.accountId}:v${updated.configVersion}`, requestId: input.requestId, traceId: input.traceId, payload: { configVersion: updated.configVersion, changedFields: Object.keys(patch), redacted: true }, accountId: input.bundle.run.accountId });
       const latest = await this.store.getAutoReplyOutbox(input.scope, queued.record.idempotencyKey);
@@ -656,9 +723,13 @@ export class WorkspaceService {
       const latestBundle = await this.store.getRun(input.input.adminId, input.input.runId);
       return { run: this.toRunView(updatedRun, latestBundle?.steps ?? input.bundle.steps), confirmation: this.toConfirmationView(input.confirmation), outbox: this.toOutboxView(latest, input.bundle.run.id) };
     } catch (error) {
+      const errorCode = error instanceof ServiceError ? error.code : 'AGENT_SETTINGS_UPDATE_FAILED';
+      if (claimedOutboxId) {
+        await this.store.retryAutoReplyOutbox({ id: claimedOutboxId, workerId, errorCode, errorDigest: errorCode, availableAt: new Date().toISOString() }).catch(() => undefined);
+      }
       const finishedAt = new Date().toISOString();
-      await this.store.updateRun(input.bundle.run.id, { status: 'failed', finishedAt, errorCode: error instanceof ServiceError ? error.code : 'AGENT_SETTINGS_UPDATE_FAILED', resultSummary: '自动回复 Agent 配置更新失败，需要人工检查' });
-      await this.store.updateRunStep(input.step.id, { status: 'failed', finishedAt, errorCode: error instanceof ServiceError ? error.code : 'AGENT_SETTINGS_UPDATE_FAILED', outputSummary: '自动回复 Agent 配置更新失败，需要人工检查' });
+      await this.store.updateRun(input.bundle.run.id, { status: 'failed', finishedAt, errorCode, resultSummary: '自动回复 Agent 配置更新失败，需要人工检查' });
+      await this.store.updateRunStep(input.step.id, { status: 'failed', finishedAt, errorCode, outputSummary: '自动回复 Agent 配置更新失败，需要人工检查' });
       throw error;
     }
   }
@@ -753,7 +824,7 @@ export class WorkspaceService {
 
   private toConfirmationView(confirmation: WorkspaceConfirmationRecord): WorkspaceConfirmationView { return { confirmationId: confirmation.id, runId: confirmation.runId, stepId: confirmation.stepId, accountId: confirmation.accountId, action: confirmation.action, policyRef: confirmation.policyRef, manifest: { ...confirmation.manifest }, status: confirmation.status, version: confirmation.version, expiresAt: confirmation.expiresAt, confirmedAt: confirmation.confirmedAt, confirmedBy: confirmation.confirmedBy, cancelledAt: confirmation.cancelledAt, createdAt: confirmation.createdAt, updatedAt: confirmation.updatedAt }; }
 
-  private toOutboxView(outbox: AutoReplyOutboxRecord, runId: string): WorkspaceOutboxView { const result = outbox.payload?.result; return { outboxId: outbox.id, runId, scope: outbox.scope, operation: outbox.operation, status: outbox.status, attempt: outbox.attempt, availableAt: outbox.availableAt, externalOutcome: outbox.externalOutcome, lastErrorCode: outbox.lastErrorCode, result: result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : undefined, idempotencyKey: outbox.idempotencyKey, createdAt: outbox.createdAt, updatedAt: outbox.updatedAt }; }
+  private toOutboxView(outbox: AutoReplyOutboxRecord, runId: string, resultOverride?: Record<string, unknown>): WorkspaceOutboxView { const result = resultOverride ?? outbox.payload?.result; return { outboxId: outbox.id, runId, scope: outbox.scope, operation: outbox.operation, status: outbox.status, attempt: outbox.attempt, availableAt: outbox.availableAt, externalOutcome: outbox.externalOutcome, lastErrorCode: outbox.lastErrorCode, result: result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : undefined, idempotencyKey: outbox.idempotencyKey, createdAt: outbox.createdAt, updatedAt: outbox.updatedAt }; }
 
   private toRunView(run: RunRecord, steps: StepRecord[]): WorkspaceRunView {
     const mappedSteps = steps.map((step) => ({ stepId: step.id, runId: step.runId, sequence: step.stepNo, kind: step.kind, label: step.label, status: step.status, startedAt: step.startedAt, finishedAt: step.finishedAt, inputSummary: step.inputSummary, outputSummary: step.outputSummary, affectedEntityRefs: [], errorCode: step.errorCode }));
@@ -768,11 +839,21 @@ const WORKSPACE_TITLE_SYSTEM_PROMPT = [
   '只输出标题本身，不要引号、编号、句号、换行或解释；保留核心对象和动作；长度不超过 28 个字符。',
 ].join(' ');
 
+function deriveInstructionTitle(instruction?: string): string | undefined {
+  if (!instruction) return undefined;
+  const firstLine = instruction
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line && !line.startsWith('附件：') && !line.startsWith('- '));
+  if (!firstLine) return undefined;
+  const cleaned = firstLine.replace(/\s+/g, ' ').replace(/[。.!！?？:：]+$/g, '').trim();
+  if (!cleaned) return undefined;
+  return cleaned.length <= 24 ? cleaned : `${cleaned.slice(0, 23).trimEnd()}…`;
+}
+
 async function summarizeWorkspaceSessionTitle(modelClient: ModelClient | undefined, instruction: string | undefined, fallback: string): Promise<string> {
   const normalizedInstruction = instruction?.replace(/\s+/g, ' ').trim();
   if (!modelClient || !normalizedInstruction) return fallback;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort('workspace_title_timeout'), 6_000);
   try {
     const result = await modelClient.complete({
       messages: [
@@ -781,7 +862,6 @@ async function summarizeWorkspaceSessionTitle(modelClient: ModelClient | undefin
       ],
       toolChoice: 'none',
       reasoningEffort: 'low',
-      signal: controller.signal,
     });
     const candidate = result.content
       .split(/\r?\n/)
@@ -794,7 +874,7 @@ async function summarizeWorkspaceSessionTitle(modelClient: ModelClient | undefin
     return candidate.length <= 28 ? candidate : `${candidate.slice(0, 27).trimEnd()}…`;
   } catch {
     return fallback;
-  } finally { clearTimeout(timeout); }
+  }
 }
 
 function mapWorkspaceStoreError(error: unknown): ServiceError {

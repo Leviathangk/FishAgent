@@ -672,6 +672,10 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
         throw new ServiceError(502, 'QR_GENERATE_FAILED', 'unable to generate xianyu qr session');
       }
     },
+    sendBuyerMessage: async ({ adminId, accountId, conversationId, text, requestId, traceId }) => {
+      const sent = await xianyuIm.sendText(adminId, accountId, conversationId, text, requestId, traceId);
+      return sent as unknown as Record<string, unknown>;
+    },
   });
   const wsServer = new WebSocketServer({ noServer: true });
   const workspaceRuntime: WorkspaceRuntime = config.agentRuntime === 'pi'
@@ -682,11 +686,10 @@ export function createApp(config: AppConfig = loadConfig(), options: CreateAppOp
     await store.recordAudit({ id: auditId, actorType: 'admin', actorId: input.actorId, action: input.action, targetRef: input.targetRef, requestId: input.requestId, traceId: input.traceId, payloadDigest: digestJson(input.payload), accountId: input.accountId, createdAt: new Date().toISOString() });
     return auditId;
   }, coupons, autoReplyAgentSettings, workspaceCommands, undefined, async (adminId, accountId) => {
+    const accountClient = await resolveAccountModelClient(adminId, accountId);
+    if (accountClient) return accountClient;
     const actor = await store.findAdminById(adminId);
-    if (actor?.role === 'admin') return modelClient;
-    const configured = await openaiSettings.resolveForRuntime(adminId, accountId);
-    if (configured.length === 0) return undefined;
-    return resolveAccountModelClient(adminId, accountId);
+    return actor?.role === 'admin' ? modelClient : undefined;
   }, adminId => auth.assertActorAccess(adminId));
 
   const server = createServer((request, response) => { void handleRequest(runtime, request, response); });
@@ -883,6 +886,7 @@ function createPiWorkspaceRuntime(config: AppConfig, store: Store, sharedModelCl
     model: config.modelName ?? 'account-configured',
     redactSecrets: [config.modelApiKey].filter((value): value is string => Boolean(value)),
     persistUserMessage: false,
+    planExecutionMode: 'autonomous',
     workspaceCommands,
     skillManager: piSkills,
     resolveModelClient: async ({ adminId, accountId }) => {

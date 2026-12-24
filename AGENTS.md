@@ -247,3 +247,13 @@ git diff --check
 允许存在的工具名分派只能位于 adapter/业务实现边界（例如 `WorkspaceCommandOrchestrator.executeModelTool()`、`PiSkillManager.executeModelTool()`）；该分派不得创建、重排、补全或判断 Plan steps，也不得成为关键词 fallback 或完成条件来源。领域 instruction parser 与幂等 replay/cache 只服务于既有业务 adapter，不得反向注入 Planner 语义。
 
 每次独立审核必须执行上下文审计，而不是简单字符串命中：分别检查 Planner、Plan contract、strict Runtime、Agent/Skill prompt、adapter dispatch、instruction parser、replay/cache，列出 allow/deny 证据；任一 Deny 上下文命中即 BLOCKED。审核结论必须包含硬编码扫描、Provider wire 是否剥离内部 `plan`、Plan/Runtime/adapter 边界、确认恢复路径和真实 DOM/数据库 E2E 证据。
+
+### 2026-12-24 Workspace 零硬编码铁律（长期强制约束，已接入 CI）
+
+本仓库的 Workspace Agent 必须具备充分的自主性，严禁任何形式的硬编码束缚：
+
+1. **禁止硬编码提示词**：`WORKSPACE_AGENT_SYSTEM_PROMPT` 及 Planner / Compaction / Skill 提示词不得硬编码具体工具名（如 `workspace_*`、`pi_skill_*`）、动作枚举、特定 Skill（如夸克网盘命令 `search`/`share`）、固定多步流程或业务关键词；工具能力完全由运行时注入的 Tool JSON Schema 与版本化 `WorkspaceToolPlanMetadata` 驱动。
+2. **禁止自然语言正则意图路由**：主模型执行链路不得使用自然语言正则猜意图或切字段；必须提供结构化、原子化的全平台工具契约，让 Agent 按 Schema 自主决策和传参。
+3. **禁止静态硬编码轮次、步数、超时与重试上限**：Planner 超时、最大计划步数、最大工具调用轮次、Skill 无进展次数、重规划次数上限等不得在 Planner/Runtime 核心路径中写死为静态拦截常量；必须通过外部运行时配置或显式 `AbortSignal` 驱动，默认不以静态魔数截断 Agent 的自主推理与多步执行。
+4. **禁止对特定 Skill（如夸克网盘）做特化硬编码**：`pi_skill_exec` 与平台写工具（如 `coupon_create`）必须保持通用契约化，允许 Agent 自主发现并组合任意已安装 Skill（含夸克网盘）与平台全量读写能力。
+5. **CI 门禁与独立审核必查**：`npm run test:workspace-no-hardcoding` 已纳入 PR CI（`.github/workflows/pr-checks.yml`）；任何独立 Review Agent 审核 Workspace 变更时，必须专门逐文件 review 硬编码问题并给出显式审查结论，任一违规即 `BLOCKED`。
