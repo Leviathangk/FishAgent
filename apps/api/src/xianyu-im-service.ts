@@ -42,6 +42,8 @@ async function prepareImSend<T>(work: () => Promise<T>): Promise<T> {
   try { return await work(); } catch (error) { throw new XianyuImSendNotStartedError(error); }
 }
 
+const CHAT_USER_INFO_API = 'mtop.taobao.idlemessage.pc.user.query';
+
 export class XianyuImService {
   private readonly clients = new Map<string, XianyuImClient>();
   private readonly clientInFlight = new Map<string, Promise<XianyuImClient>>();
@@ -65,6 +67,10 @@ export class XianyuImService {
   private closed = false;
   private readonly deletedAccounts = new Set<string>();
   private readonly identityCache = new Map<string, { buyerDisplayName?: string; buyerAvatarUrl?: string }>();
+  private readonly listConversationsInFlight = new Map<string, Promise<ExternalPage>>();
+  private readonly chatUserInfoPausedByAccount = new Map<string, { credentialGeneration?: number; pausedAt: number }>();
+  private readonly chatUserInfoVerifiedGeneration = new Map<string, number>();
+  private readonly credentialResetRecheckInFlight = new Map<string, Promise<void>>();
   private readonly tradeRoleResolver: ConversationTradeRoleResolver;
   private readonly maxAutoReplyMessageAgeMs: number;
   private readonly inboundInboxWorker: InboundInboxWorker;
@@ -109,34 +115,105 @@ export class XianyuImService {
 
   async listConversations(adminId: string, accountId: string, startCursor?: number, limit = 50): Promise<ExternalPage> {
     if (this.ownerClient) return this.ownerClient.call('listConversations', [adminId, accountId, startCursor, limit]);
+    if (startCursor === undefined) {
+      const inFlightKey = `${adminId}:${accountId}:${limit}`;
+      const existing = this.listConversationsInFlight.get(inFlightKey);
+      if (existing) return existing;
+      const task = this.listConversationsUncached(adminId, accountId, startCursor, limit)
+        .finally(() => { if (this.listConversationsInFlight.get(inFlightKey) === task) this.listConversationsInFlight.delete(inFlightKey); });
+      this.listConversationsInFlight.set(inFlightKey, task);
+      return task;
+    }
+    return this.listConversationsUncached(adminId, accountId, startCursor, limit);
+  }
+
+  private async listConversationsUncached(adminId: string, accountId: string, startCursor?: number, limit = 50): Promise<ExternalPage> {
     const client = await this.ensureClient(adminId, accountId);
     let cursor = startCursor;
     let hasMore = false;
     let nextCursor: number | undefined;
     const maxPages = startCursor === undefined ? 20 : 1;
+    let chatUserInfoPausedForRun = false;
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
       const page = await this.withAccountFailure(adminId, accountId, () => client.listConversations(cursor, limit), 'im_read');
       const items = Array.isArray(page.userConvs) ? page.userConvs : [];
       const parsedItems = items.map((item) => normalizeConversation(item, client.selfUserIds)).filter((item): item is NonNullable<ReturnType<typeof normalizeConversation>> => Boolean(item));
+      const existingByRef = new Map<string, ConversationRecord | undefined>();
+      for (const parsed of parsedItems) {
+        const existing = await this.store.findConversationByExternalRef(adminId, accountId, parsed.externalConversationRef);
+        existingByRef.set(parsed.externalConversationRef, existing);
+      }
       // The conversation payload is not consistent across account/session
       // types: some rows include the avatar but omit the nickname and others
-      // include neither. Enrich whenever either identity field is missing so
-      // the list does not silently fall back to a numeric buyer id.
-      const enrichTargets = parsedItems.filter((item) => !item.buyerAvatarUrl || !item.buyerDisplayName);
+      // include neither. Reuse locally stored identity fields first so restarts
+      // do not re-query historical rows, and only enrich rows still missing data.
+      const enrichTargets: typeof parsedItems = [];
       const enrichedEntries: Array<readonly [string, typeof parsedItems[number]]> = [];
-      // Resolve every incomplete row, but keep the external profile calls bounded
-      // so a large conversation page does not create an unbounded request burst.
-      for (let index = 0; index < enrichTargets.length; index += 8) {
-        const batch = enrichTargets.slice(index, index + 8);
-        const resolved = await Promise.all(batch.map(async (item) => [item.externalConversationRef, await this.enrichConversationIdentity(adminId, accountId, item)] as const));
-        enrichedEntries.push(...resolved);
+      for (const item of parsedItems) {
+        const existing = existingByRef.get(item.externalConversationRef);
+        const mergedItem = {
+          ...item,
+          buyerDisplayName: item.buyerDisplayName ?? existing?.buyerDisplayName,
+          buyerAvatarUrl: item.buyerAvatarUrl ?? existing?.buyerAvatarUrl,
+        };
+        if (mergedItem.buyerAvatarUrl && mergedItem.buyerDisplayName) {
+          this.identityCache.set(`${accountId}:${mergedItem.externalConversationRef}`, {
+            buyerDisplayName: mergedItem.buyerDisplayName,
+            buyerAvatarUrl: mergedItem.buyerAvatarUrl,
+          });
+          enrichedEntries.push([mergedItem.externalConversationRef, mergedItem] as const);
+        } else {
+          enrichTargets.push(mergedItem);
+        }
+      }
+      if (enrichTargets.length > 0 && !chatUserInfoPausedForRun) {
+        const gate = await this.evaluateChatUserInfoGate(adminId, accountId, { allowColdProbe: true });
+        if (gate.skip) {
+          chatUserInfoPausedForRun = true;
+        } else {
+          let cursorIndex = 0;
+          if (gate.needsColdProbe) {
+            const firstItem = enrichTargets[0]!;
+            const firstResult = await this.enrichConversationIdentityWithStatus(adminId, accountId, firstItem, {
+              credentialGeneration: gate.generation,
+            });
+            enrichedEntries.push([firstItem.externalConversationRef, firstResult.parsed] as const);
+            cursorIndex = 1;
+            if (firstResult.paused || !firstResult.succeeded) {
+              chatUserInfoPausedForRun = true;
+            }
+          }
+          // Resolve remaining incomplete rows in bounded batches, stopping
+          // immediately if verification is triggered on this account.
+          for (let index = cursorIndex; index < enrichTargets.length && !chatUserInfoPausedForRun; index += 8) {
+            if (this.isChatUserInfoPausedInMemory(adminId, accountId, gate.generation)) {
+              chatUserInfoPausedForRun = true;
+              break;
+            }
+            const batch = enrichTargets.slice(index, index + 8);
+            const resolved = await Promise.all(batch.map(async (item) => {
+              const result = await this.enrichConversationIdentityWithStatus(adminId, accountId, item, {
+                credentialGeneration: gate.generation,
+              });
+              return { ref: item.externalConversationRef, result };
+            }));
+            for (const entry of resolved) {
+              enrichedEntries.push([entry.ref, entry.result.parsed] as const);
+              if (entry.result.paused) chatUserInfoPausedForRun = true;
+            }
+          }
+        }
       }
       const enrichedByRef = new Map(enrichedEntries);
       const account = await this.store.getAccount(adminId, accountId);
       let remoteRoleLookupsRemaining = 16;
       for (const parsed of parsedItems) {
-        const merged = enrichedByRef.get(parsed.externalConversationRef) ?? parsed;
-        const existing = await this.store.findConversationByExternalRef(adminId, accountId, merged.externalConversationRef);
+        const existing = existingByRef.get(parsed.externalConversationRef);
+        const merged = enrichedByRef.get(parsed.externalConversationRef) ?? {
+          ...parsed,
+          buyerDisplayName: parsed.buyerDisplayName ?? existing?.buyerDisplayName,
+          buyerAvatarUrl: parsed.buyerAvatarUrl ?? existing?.buyerAvatarUrl,
+        };
         const effectiveItemRef = merged.itemRef ?? existing?.itemRef;
         const needsResolution = !isStoredTradeRoleFresh(existing, effectiveItemRef)
           || Boolean(merged.itemSellerRef && normalizeTradeIdentity(merged.itemSellerRef) !== normalizeTradeIdentity(existing?.itemSellerRef));
@@ -390,7 +467,7 @@ export class XianyuImService {
     this.transportHeartbeatTimers.clear();
     for (const timer of this.verificationRecoveryTimers.values()) clearTimeout(timer);
     this.verificationRecoveryTimers.clear();
-    await Promise.allSettled([...this.verificationRecoveryInFlight.values(), ...this.tokenRefreshInFlight.values(), ...this.chatRefreshInFlight.values(), ...this.credentialRefreshInFlight.values()]);
+    await Promise.allSettled([...this.verificationRecoveryInFlight.values(), ...this.credentialResetRecheckInFlight.values(), ...this.tokenRefreshInFlight.values(), ...this.chatRefreshInFlight.values(), ...this.credentialRefreshInFlight.values()]);
     this.credentialRefreshInFlight.clear();
     const inFlight = [...this.clientInFlight.values()];
     this.clientInFlight.clear();
@@ -398,6 +475,10 @@ export class XianyuImService {
     this.recoveryRetryAfter.clear();
     this.verificationInFlight.clear();
     this.verificationRetryAfter.clear();
+    this.listConversationsInFlight.clear();
+    this.chatUserInfoPausedByAccount.clear();
+    this.chatUserInfoVerifiedGeneration.clear();
+    this.credentialResetRecheckInFlight.clear();
     const clients = new Set(this.clients.values());
     this.clients.clear();
     this.identityCache.clear();
@@ -522,6 +603,7 @@ export class XianyuImService {
           source, riskSource: remaining?.riskSource, errorCode: readRecoveryFailed ? 'XIANYU_VERIFICATION_READ_RECOVERY_FAILED' : 'XIANYU_VERIFICATION_RISK_UNRESOLVED' }));
         return;
       }
+      this.chatUserInfoPausedByAccount.delete(key);
       console.info(JSON.stringify({ component: 'xianyu-im', event: 'verification_recovery_completed', adminId, accountId, source }));
     }).catch(error => {
       this.verificationRetryAfter.set(key, Date.now() + 30_000);
@@ -734,14 +816,15 @@ export class XianyuImService {
     }
     for (const [key, timer] of this.transportHeartbeatTimers) if (matches(key)) { clearInterval(timer); this.transportHeartbeatTimers.delete(key); }
     const pending: Promise<unknown>[] = [];
-    for (const entries of [this.clientInFlight, this.verificationInFlight, this.recoveryInFlight, this.chatRefreshInFlight, this.credentialRefreshInFlight, this.tokenRefreshInFlight, this.verificationRecoveryInFlight]) {
+    for (const entries of [this.clientInFlight, this.verificationInFlight, this.recoveryInFlight, this.chatRefreshInFlight, this.credentialRefreshInFlight, this.tokenRefreshInFlight, this.verificationRecoveryInFlight, this.credentialResetRecheckInFlight]) {
       for (const [key, promise] of entries) if (matches(key)) pending.push(promise);
     }
     await Promise.allSettled(pending);
     for (const [key, client] of this.clients) if (matches(key)) { this.clients.delete(key); await client.disconnect(); }
-    for (const entries of [this.clientInFlight, this.verificationInFlight, this.recoveryInFlight, this.recoveryRetryAfter, this.verificationRetryAfter, this.chatRefreshInFlight, this.credentialRefreshInFlight, this.tokenRefreshInFlight, this.verificationRecoveryInFlight]) {
+    for (const entries of [this.clientInFlight, this.verificationInFlight, this.recoveryInFlight, this.recoveryRetryAfter, this.verificationRetryAfter, this.chatRefreshInFlight, this.credentialRefreshInFlight, this.tokenRefreshInFlight, this.verificationRecoveryInFlight, this.credentialResetRecheckInFlight, this.chatUserInfoPausedByAccount, this.chatUserInfoVerifiedGeneration]) {
       for (const key of entries.keys()) if (matches(key)) entries.delete(key);
     }
+    for (const key of this.listConversationsInFlight.keys()) if (key.includes(`:${accountId}:`)) this.listConversationsInFlight.delete(key);
     for (const key of this.identityCache.keys()) if (key.startsWith(`${accountId}:`)) this.identityCache.delete(key);
     this.tradeRoleResolver.clearCache(accountId);
   }
@@ -750,6 +833,14 @@ export class XianyuImService {
     if (this.ownerClient) return this.ownerClient.call('resetClient', [adminId, accountId]);
     const key = `${adminId}:${accountId}`;
     this.clientResetEpoch.set(key, (this.clientResetEpoch.get(key) ?? 0) + 1);
+    this.chatUserInfoPausedByAccount.delete(key);
+    this.chatUserInfoVerifiedGeneration.delete(key);
+    this.verificationRetryAfter.delete(key);
+    const pendingVerificationTimer = this.verificationRecoveryTimers.get(key);
+    if (pendingVerificationTimer) {
+      clearTimeout(pendingVerificationTimer);
+      this.verificationRecoveryTimers.delete(key);
+    }
     const inFlight = this.clientInFlight.get(key);
     this.clientInFlight.delete(key);
     const client = this.clients.get(key);
@@ -768,6 +859,79 @@ export class XianyuImService {
         this.clients.delete(key);
       }
     }
+    this.scheduleVerificationRecheckAfterReset(adminId, accountId);
+  }
+
+  pauseChatUserInfoLookup(adminId: string, accountId: string, credentialGeneration?: number): void {
+    const key = `${adminId}:${accountId}`;
+    this.chatUserInfoPausedByAccount.set(key, { credentialGeneration, pausedAt: Date.now() });
+    this.chatUserInfoVerifiedGeneration.delete(key);
+  }
+
+  clearChatUserInfoPause(adminId: string, accountId: string, credentialGeneration?: number): void {
+    const key = `${adminId}:${accountId}`;
+    this.chatUserInfoPausedByAccount.delete(key);
+    if (credentialGeneration !== undefined) this.chatUserInfoVerifiedGeneration.set(key, credentialGeneration);
+  }
+
+  private scheduleVerificationRecheckAfterReset(adminId: string, accountId: string): void {
+    if (this.closed || this.deletedAccounts.has(accountId)) return;
+    const key = `${adminId}:${accountId}`;
+    if (this.credentialResetRecheckInFlight.has(key)) return;
+    const task = Promise.resolve().then(async () => {
+      if (this.closed || this.deletedAccounts.has(accountId)) return;
+      const account = await this.store.getAccount(adminId, accountId);
+      if (!account || account.status === 'disabled' || (!account.riskEpisode && account.status !== 'verification_required')) return;
+      const credential = await this.store.getCredential(adminId, accountId);
+      if (this.closed || this.deletedAccounts.has(accountId) || credential?.status !== 'active' || !credential.cookieHeader) return;
+      await recheckVerificationRisks(this.store, this.mtop, adminId, accountId);
+    }).catch(() => undefined).finally(() => {
+      if (this.credentialResetRecheckInFlight.get(key) === task) this.credentialResetRecheckInFlight.delete(key);
+    });
+    this.credentialResetRecheckInFlight.set(key, task);
+  }
+
+  private isChatUserInfoPausedInMemory(adminId: string, accountId: string, generation?: number): boolean {
+    const key = `${adminId}:${accountId}`;
+    const paused = this.chatUserInfoPausedByAccount.get(key);
+    if (!paused) return false;
+    if (generation !== undefined && paused.credentialGeneration !== undefined && paused.credentialGeneration !== generation) {
+      this.chatUserInfoPausedByAccount.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  private async evaluateChatUserInfoGate(
+    adminId: string,
+    accountId: string,
+    options: { allowColdProbe: boolean },
+  ): Promise<{ skip: boolean; generation?: number; needsColdProbe: boolean }> {
+    const key = `${adminId}:${accountId}`;
+    const credential = await this.store.getCredential(adminId, accountId);
+    const generation = credential?.generation;
+    if (this.isChatUserInfoPausedInMemory(adminId, accountId, generation)) {
+      return { skip: true, generation, needsColdProbe: false };
+    }
+    const account = await this.store.getAccount(adminId, accountId);
+    const risks = await this.store.listAccountVerificationRisks(adminId, accountId);
+    const hasVerificationRisk = account?.status === 'verification_required'
+      || risks.some((risk) => risk.source === CHAT_USER_INFO_API);
+    const alreadyVerifiedForGeneration = generation !== undefined && this.chatUserInfoVerifiedGeneration.get(key) === generation;
+    if (hasVerificationRisk) {
+      if (!options.allowColdProbe) {
+        return { skip: true, generation, needsColdProbe: false };
+      }
+      // Allow a single serialized cold probe per fresh credential generation so
+      // a newly saved Cookie can clear verification_required even when browser
+      // verification recovery is disabled.
+      if (generation !== undefined && !alreadyVerifiedForGeneration) {
+        return { skip: false, generation, needsColdProbe: true };
+      }
+      return { skip: true, generation, needsColdProbe: false };
+    }
+    const needsColdProbe = options.allowColdProbe && !alreadyVerifiedForGeneration;
+    return { skip: false, generation, needsColdProbe };
   }
 
   private async getConversation(adminId: string, accountId: string, conversationId: string): Promise<ConversationRecord> {
@@ -1282,22 +1446,59 @@ export class XianyuImService {
     return saved;
   }
 
-  private async enrichConversationIdentity(adminId: string, accountId: string, parsed: { externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }): Promise<typeof parsed> {
+  private async enrichConversationIdentity<T extends { externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }>(
+    adminId: string,
+    accountId: string,
+    parsed: T,
+  ): Promise<T & { buyerDisplayName?: string; buyerAvatarUrl?: string }> {
+    const gate = await this.evaluateChatUserInfoGate(adminId, accountId, { allowColdProbe: false });
+    if (gate.skip) return parsed;
+    const result = await this.enrichConversationIdentityWithStatus(adminId, accountId, parsed, {
+      credentialGeneration: gate.generation,
+    });
+    return result.parsed;
+  }
+
+  private async enrichConversationIdentityWithStatus<T extends { externalConversationRef: string; buyerRef: string; buyerDisplayName?: string; buyerAvatarUrl?: string; itemRef?: string; itemTitle?: string; itemImageUrl?: string; unreadCount?: number; lastMessagePreview?: string; lastMessageAt?: string }>(
+    adminId: string,
+    accountId: string,
+    parsed: T,
+    options: { credentialGeneration?: number } = {},
+  ): Promise<{ parsed: T & { buyerDisplayName?: string; buyerAvatarUrl?: string }; paused: boolean; succeeded: boolean }> {
     const cacheKey = `${accountId}:${parsed.externalConversationRef}`;
     const cached = this.identityCache.get(cacheKey);
-    if (cached) return { ...parsed, ...cached };
+    if (cached) return { parsed: { ...parsed, ...cached }, paused: false, succeeded: true };
     if (parsed.buyerAvatarUrl && parsed.buyerDisplayName) {
       this.identityCache.set(cacheKey, { buyerDisplayName: parsed.buyerDisplayName, buyerAvatarUrl: parsed.buyerAvatarUrl });
-      return parsed;
+      return { parsed, paused: false, succeeded: true };
+    }
+    if (this.isChatUserInfoPausedInMemory(adminId, accountId, options.credentialGeneration)) {
+      return { parsed, paused: true, succeeded: false };
     }
     try {
       const profile = await withTimeout(this.mtop.fetchChatUserInfo(adminId, accountId, parsed.externalConversationRef), 2_500);
-      if (!profile) return parsed;
+      if (!profile) {
+        return { parsed, paused: this.isChatUserInfoPausedInMemory(adminId, accountId, options.credentialGeneration), succeeded: false };
+      }
+      const isVerificationFailure = profile.errorCode === 'ACCOUNT_VALIDATION_REQUIRED'
+        || (profile.success === false && classifyXianyuFailure({ errorCode: profile.errorCode, message: profile.message, accountInvalid: profile.accountInvalid }).kind === 'verification_required');
+      if (isVerificationFailure) {
+        this.pauseChatUserInfoLookup(adminId, accountId, options.credentialGeneration);
+        return { parsed, paused: true, succeeded: false };
+      }
+      const succeeded = profile.success === true || Boolean(profile.buyerDisplayName || profile.buyerAvatarUrl);
+      if (succeeded && options.credentialGeneration !== undefined) {
+        this.chatUserInfoVerifiedGeneration.set(`${adminId}:${accountId}`, options.credentialGeneration);
+      }
       const identity = { buyerDisplayName: profile.buyerDisplayName, buyerAvatarUrl: profile.buyerAvatarUrl };
       if (identity.buyerDisplayName || identity.buyerAvatarUrl) this.identityCache.set(cacheKey, identity);
-      return { ...parsed, buyerDisplayName: parsed.buyerDisplayName ?? identity.buyerDisplayName, buyerAvatarUrl: parsed.buyerAvatarUrl ?? identity.buyerAvatarUrl };
+      return {
+        parsed: { ...parsed, buyerDisplayName: parsed.buyerDisplayName ?? identity.buyerDisplayName, buyerAvatarUrl: parsed.buyerAvatarUrl ?? identity.buyerAvatarUrl },
+        paused: false,
+        succeeded,
+      };
     } catch {
-      return parsed;
+      return { parsed, paused: this.isChatUserInfoPausedInMemory(adminId, accountId, options.credentialGeneration), succeeded: false };
     }
   }
 

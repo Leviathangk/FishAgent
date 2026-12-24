@@ -15,6 +15,9 @@
 .accounts-current-description { margin-top: 8px; font-size: 11px; }
 .accounts-domain-panel { display: flex; flex: 1; min-height: 0; flex-direction: column; padding: 0; overflow: hidden; }
 .accounts-domain-toolbar { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 16px 18px; border-bottom: 1px solid var(--border); }
+.accounts-domain-verification-guide { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--warn-bg); color: var(--text); font-size: 11px; line-height: 1.55; }
+.accounts-domain-verification-guide strong { color: var(--warn); font-weight: 800; white-space: nowrap; }
+.accounts-domain-verification-guide span { color: var(--sub); min-width: 0; }
 .accounts-domain-toolbar h2 { margin: 0 0 3px; }
 .accounts-domain-toolbar p { margin: 0; font-size: 11px; }
 .accounts-domain-toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
