@@ -112,6 +112,7 @@ export class WorkspaceCommandOrchestrator {
               action: { type: 'string', description: 'Optional read action (e.g. verify for accounts, test_models for model_settings, list/detail/summary).' },
               section: { type: 'string', description: 'Optional sub-resource (e.g. detail/automation/knowledge_base for products, detail/delivery_preview for orders, conversations/history for messages).' },
               productId: { type: 'string', description: 'Internal product ID when reading product detail, automation, or knowledge base.' },
+              productIds: { type: 'array', items: { type: 'string' }, description: 'Optional list of internal product IDs when batch-reading product automation rules in one call.' },
               batchId: { type: 'string', description: 'Coupon batch ID when reading a specific coupon batch.' },
               orderNo: { type: 'string', description: 'Order number when reading order detail or delivery preview.' },
               conversationId: { type: 'string', description: 'Conversation ID when reading buyer message history.' },
@@ -131,20 +132,6 @@ export class WorkspaceCommandOrchestrator {
             required: ['resource'],
           },
           plan: workspacePlatformReadPlan,
-        },
-      },
-      {
-        type: 'function',
-        function: {
-          name: 'workspace_read',
-          description: 'Compatibility natural-language read tool for the selected account. Prefer workspace_analytics for operational analysis and workspace_platform_read for structured domain queries.',
-          parameters: {
-            type: 'object',
-            additionalProperties: false,
-            properties: { instruction: { type: 'string', description: 'The complete read request to execute.' } },
-            required: ['instruction'],
-          },
-          plan: workspaceReadPlan,
         },
       },
       {
@@ -891,13 +878,80 @@ export class WorkspaceCommandOrchestrator {
     }
 
     if (resource === 'products') {
+      const productIds = Array.isArray(args.productIds)
+        ? [...new Set(args.productIds.filter((item): item is string => typeof item === 'string').map((item) => item.trim()).filter(Boolean))]
+        : [];
+      if (section === 'automation' && productIds.length > 0) {
+        const loaded = await Promise.all(productIds.map(async (id) => {
+          const config = await this.deps.productAutomation.get(input.adminId, id);
+          if (config.product.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+          const couponBatches = await this.loadAutomationCouponBatches(input.adminId, config.config);
+          return {
+            productId: config.productId,
+            configVersion: config.configVersion,
+            product: { id: config.product.id, title: config.product.title },
+            config: config.config,
+            couponBatches: couponBatches.map((b: Record<string, unknown>) => ({ id: b.id, sequenceId: b.sequenceId, label: b.label, purpose: b.purpose, status: b.status })),
+          };
+        }));
+        return {
+          kind: 'read',
+          title: '批量商品自动化规则',
+          summary: `已读取 ${loaded.length} 个商品的自动化规则`,
+          content: loaded.map((item, idx) => `${idx + 1}. ${item.product.title}（v${item.configVersion}）：自动发货=${item.config.paidAutoDelivery.enabled ? '开' : '关'}（卡券=${item.config.paidAutoDelivery.couponBatchIds.join(',') || '无'}），改价=${item.config.unpaidAutoReprice.enabled ? '开' : '关'}，赠品=${item.config.reviewGift.enabled ? '开' : '关'}，求评=${item.config.reviewReminder.enabled ? '开' : '关'}`).join('\n'),
+          data: { total: loaded.length, items: loaded },
+        };
+      }
+      if (section === 'knowledge_base' && productIds.length > 0) {
+        const loaded = await Promise.all(productIds.map(async (id) => {
+          const product = await this.deps.products.get(input.adminId, id);
+          if (product.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+          const kb = product.knowledgeBase?.trim() ?? '';
+          return { productId: product.id, title: product.title, configVersion: product.configVersion, hasKnowledgeBase: kb.length > 0, knowledgeBase: kb };
+        }));
+        return {
+          kind: 'read',
+          title: '批量商品知识库',
+          summary: `已读取 ${loaded.length} 个商品的知识库`,
+          content: loaded.map((item, idx) => `${idx + 1}. ${item.title}：${item.hasKnowledgeBase ? `已配置（${item.knowledgeBase.length} 字）` : '未配置'}`).join('\n'),
+          data: { total: loaded.length, items: loaded },
+        };
+      }
+      if (section === 'detail' && productIds.length > 0) {
+        const loaded = await Promise.all(productIds.map(async (id) => {
+          const product = await this.deps.products.get(input.adminId, id);
+          if (product.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
+          return compactProductSummary(product);
+        }));
+        return {
+          kind: 'read',
+          title: '批量商品详情',
+          summary: `已读取 ${loaded.length} 个商品详情`,
+          content: loaded.map((item, idx) => `${idx + 1}. ${String(item.title)} · ${String(item.status)} · ${formatMoney(typeof item.priceMinor === 'number' ? item.priceMinor : undefined)}`).join('\n'),
+          data: { total: loaded.length, items: loaded },
+        };
+      }
       const productId = typeof args.productId === 'string' ? args.productId.trim() : '';
       if (productId) {
         if (section === 'automation') {
           const config = await this.deps.productAutomation.get(input.adminId, productId);
           if (config.product.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
           const couponBatches = await this.loadAutomationCouponBatches(input.adminId, config.config);
-          return { kind: 'read', title: '商品自动化规则', summary: `已读取商品自动化规则（v${config.configVersion}）`, content: formatAutomationPersistedResult({ product: { id: config.product.id, title: config.product.title }, configVersion: config.configVersion, config: config.config, couponBatches, persisted: true }), data: { ...config, couponBatches } };
+          return {
+            kind: 'read',
+            title: '商品自动化规则',
+            summary: `已读取商品自动化规则（v${config.configVersion}）`,
+            content: formatAutomationPersistedResult({ product: { id: config.product.id, title: config.product.title }, configVersion: config.configVersion, config: config.config, couponBatches, persisted: true }),
+            data: {
+              id: config.id,
+              productId: config.productId,
+              accountId: config.accountId,
+              configVersion: config.configVersion,
+              product: { id: config.product.id, title: config.product.title },
+              config: config.config,
+              couponBatches,
+            },
+          };
         }
         if (section === 'knowledge_base') {
           const product = await this.deps.products.get(input.adminId, productId);
@@ -917,19 +971,41 @@ export class WorkspaceCommandOrchestrator {
 
     if (resource === 'coupons') {
       const batchId = typeof args.batchId === 'string' ? args.batchId.trim() : '';
+      const couponMetaFlags = (item: { purpose: string; totalCount: number; assets?: Array<{ status: string }>; metadata?: { textContent?: string; description?: string; dataContent?: string; apiConfig?: { url?: string }; imageUrls?: string[] } }) => {
+        const imageCount = (item.assets?.filter((a) => a.status === 'active').length ?? 0) || (item.metadata?.imageUrls?.length ?? 0);
+        const textContentLength = typeof item.metadata?.textContent === 'string' ? item.metadata.textContent.trim().length : 0;
+        const hasTextContent = textContentLength > 0;
+        const hasDataContent = Boolean(item.metadata?.dataContent?.trim()) || item.totalCount > 0;
+        const apiConfigured = Boolean(item.metadata?.apiConfig?.url?.trim());
+        const configured = item.purpose === 'text'
+          ? hasTextContent
+          : item.purpose === 'data'
+            ? hasDataContent
+            : item.purpose === 'api'
+              ? apiConfigured
+              : imageCount > 0;
+        return { imageCount, hasTextContent, textContentLength, hasDataContent, apiConfigured, configured, hasDescription: Boolean(item.metadata?.description) };
+      };
       if (batchId) {
         const batch = await this.deps.store.getCouponBatch(input.adminId, batchId);
         if (!batch) throw new ServiceError(404, 'NOT_FOUND', `未找到卡券批次 ${batchId}`);
         if (batch.accountId !== input.accountId) throw new ServiceError(403, 'FORBIDDEN', 'account scope required');
-        const imageCount = (batch.assets?.filter((a) => a.status === 'active').length ?? 0) || (batch.metadata?.imageUrls?.length ?? 0);
-        return { kind: 'read', title: '卡券批次详情', summary: `已读取卡券批次 ${batch.label ?? batch.id}`, content: `卡券 ${batch.label ?? batch.id}（编号 ${batch.sequenceId ?? batch.id}）· 类型 ${batch.purpose} · 状态 ${batch.status} · 图片 ${imageCount} 张 · 可用 ${batch.availableCount ?? '—'}/${batch.totalCount}`, data: { batch: { id: batch.id, batchId: String(batch.sequenceId ?? batch.id), sequenceId: batch.sequenceId, label: batch.label, purpose: batch.purpose, status: batch.status, imageCount, hasDescription: Boolean(batch.metadata?.description), totalCount: batch.totalCount, availableCount: batch.availableCount, reservedCount: batch.reservedCount, consumedCount: batch.consumedCount, bindings: batch.bindings ?? [], updatedAt: batch.updatedAt }, redacted: true } };
+        const flags = couponMetaFlags(batch);
+        const contentState = batch.purpose === 'text'
+          ? (flags.hasTextContent ? `正文已配置（${flags.textContentLength} 字，已脱敏）` : '正文未配置')
+          : batch.purpose === 'api'
+            ? (flags.apiConfigured ? 'API 已配置（已脱敏）' : 'API 未配置')
+            : batch.purpose === 'image'
+              ? `图片 ${flags.imageCount} 张`
+              : `可用 ${batch.availableCount ?? '—'}/${batch.totalCount}`;
+        return { kind: 'read', title: '卡券批次详情', summary: `已读取卡券批次 ${batch.label ?? batch.id}`, content: `卡券 ${batch.label ?? batch.id}（编号 ${batch.sequenceId ?? batch.id}）· 类型 ${batch.purpose} · 状态 ${batch.status} · ${contentState} · 图片 ${flags.imageCount} 张 · 可用 ${batch.availableCount ?? '—'}/${batch.totalCount}`, data: { batch: { id: batch.id, batchId: String(batch.sequenceId ?? batch.id), sequenceId: batch.sequenceId, label: batch.label, purpose: batch.purpose, status: batch.status, ...flags, totalCount: batch.totalCount, availableCount: batch.availableCount, reservedCount: batch.reservedCount, consumedCount: batch.consumedCount, bindings: batch.bindings ?? [], updatedAt: batch.updatedAt }, redacted: true } };
       }
       const result = await this.deps.store.listCouponBatches(input.adminId, { accountId: input.accountId, page, pageSize, sortBy: 'createdAt', sortOrder: 'desc' });
       const rows = result.items.map((item) => {
-        const imageCount = (item.assets?.filter((a) => a.status === 'active').length ?? 0) || (item.metadata?.imageUrls?.length ?? 0);
-        return { id: item.id, batchId: String(item.sequenceId ?? item.id), sequenceId: item.sequenceId, label: item.label ?? item.sequenceId ?? item.id, purpose: item.purpose, status: item.status, imageCount, hasDescription: Boolean(item.metadata?.description), totalCount: item.totalCount, availableCount: item.availableCount, reservedCount: item.reservedCount, consumedCount: item.consumedCount, bindingCount: item.bindings?.length ?? 0, productIds: item.bindings?.map((b) => b.productId) ?? [], updatedAt: item.updatedAt };
+        const flags = couponMetaFlags(item);
+        return { id: item.id, batchId: String(item.sequenceId ?? item.id), sequenceId: item.sequenceId, label: item.label ?? item.sequenceId ?? item.id, purpose: item.purpose, status: item.status, ...flags, totalCount: item.totalCount, availableCount: item.availableCount, reservedCount: item.reservedCount, consumedCount: item.consumedCount, bindingCount: item.bindings?.length ?? 0, productIds: item.bindings?.map((b) => b.productId) ?? [], updatedAt: item.updatedAt };
       });
-      return { kind: 'read', title: '卡券批次列表', summary: `已读取 ${result.total} 个卡券批次`, content: rows.length ? rows.map((r, i) => `${i + 1}. ${r.label}（${r.id}）· ${r.purpose} · ${r.status} · 可用 ${r.availableCount ?? '—'}/${r.totalCount}`).join('\n') : '当前账号暂无卡券批次。', data: { total: result.total, page, pageSize, items: rows } };
+      return { kind: 'read', title: '卡券批次列表', summary: `已读取 ${result.total} 个卡券批次`, content: rows.length ? rows.map((r, i) => `${i + 1}. ${r.label}（${r.batchId}）· ${r.purpose} · ${r.status} · ${r.configured ? '内容已配置' : '内容未配置'} · 绑定商品 ${r.bindingCount}`).join('\n') : '当前账号暂无卡券批次。', data: { total: result.total, page, pageSize, items: rows, redacted: true } };
     }
 
     if (resource === 'orders') {
@@ -1070,7 +1146,22 @@ function normalizeDeliveryType(value?: string): OrderDeliveryType | undefined {
 }
 function normalizeAfterSalesStatus(value?: string): OrderRecord['afterSalesStatus'] | undefined { if (!value) return undefined; if (/退款中|refunding/i.test(value)) return 'refunding'; if (/已退款|refunded/i.test(value)) return 'refunded'; if (/申请|requested|售后/i.test(value)) return 'requested'; if (/关闭|closed/i.test(value)) return 'closed'; return value === 'none' ? 'none' : undefined; }
 function safeProduct(product: ProductRecord): Record<string, unknown> { return { ...product }; }
-function productListResult(items: ProductRecord[], total: number): WorkspaceCommandResult { const rows = items.map((item) => safeProduct(item)); return { kind: 'products', title: '商品查询', summary: `已读取 ${total} 个商品`, content: rows.length ? [`当前账号共有 ${total} 个商品：`, ...rows.map((item, index) => `${index + 1}. ${String(item.title)} · ${String(item.status)} · ${formatMoney(typeof item.priceMinor === 'number' ? item.priceMinor : undefined)}`)].join('\n') : '当前账号暂无匹配商品。', data: { total, items: rows } }; }
+function compactProductSummary(product: ProductRecord): Record<string, unknown> {
+  return {
+    id: product.id,
+    externalProductRef: product.externalProductRef,
+    title: product.title,
+    status: product.status,
+    priceMinor: product.priceMinor,
+    skuCount: product.skuCount,
+    couponBindingCount: product.couponBatches?.length ?? 0,
+    hasKnowledgeBase: Boolean(product.knowledgeBase?.trim()),
+    configVersion: product.configVersion,
+    autoReplyEnabled: product.autoReplyEnabled,
+    updatedAt: product.updatedAt,
+  };
+}
+function productListResult(items: ProductRecord[], total: number): WorkspaceCommandResult { const rows = items.map((item) => compactProductSummary(item)); return { kind: 'products', title: '商品查询', summary: `已读取 ${total} 个商品`, content: rows.length ? [`当前账号共有 ${total} 个商品：`, ...rows.map((item, index) => `${index + 1}. ${String(item.title)} · ${String(item.status)} · ${formatMoney(typeof item.priceMinor === 'number' ? item.priceMinor : undefined)}`)].join('\n') : '当前账号暂无匹配商品。', data: { total, items: rows } }; }
 function orderListResult(items: OrderRecord[], total: number): WorkspaceCommandResult { const rows = items.map((item) => ({ orderNo: item.orderNo, itemTitle: item.itemTitle, amountMinor: item.amountMinor, paymentStatus: item.paymentStatus, orderStatus: item.orderStatus, deliveryStatus: item.deliveryStatus, afterSalesStatus: item.afterSalesStatus, createdAt: item.createdAt, updatedAt: item.updatedAt, redacted: true })); return { kind: 'orders', title: '订单查询', summary: `已读取 ${total} 个订单`, content: rows.length ? [`当前账号共有 ${total} 个订单：`, ...rows.map((item, index) => `${index + 1}. ${item.orderNo} · ${item.itemTitle} · 支付 ${item.paymentStatus} · 交付 ${item.deliveryStatus} · 售后 ${item.afterSalesStatus}`)].join('\n') : '当前账号暂无匹配订单。', data: { total, items: rows } }; }
 function formatAutomationPersistedResult(result: { product: { id: string; externalProductRef?: string; title: string }; configVersion: number; config: ProductAutomationConfig; couponBatches: Array<{ id: string; sequenceId?: string; label?: string; purpose?: string; status?: string; availableCount?: number }>; persisted: boolean; persistenceVerifiedAt?: string }): string {
   const config = result.config;

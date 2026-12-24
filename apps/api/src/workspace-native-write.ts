@@ -1,6 +1,7 @@
 import type { AutoReplyAgentConfigPatch, CouponBatchMetadata, ProductRecord, Store } from './domain.js';
+import { ServiceError } from './services.js';
 
-export type NativeWorkspaceWriteKind = 'product_publish' | 'product_update' | 'coupon_create' | 'agent_settings_update' | 'product_knowledge_update' | 'product_automation_update' | 'coupon_update' | 'coupon_enable' | 'coupon_disable' | 'coupon_bind' | 'coupon_unbind' | 'coupon_void' | 'coupon_copy' | 'model_settings_update' | 'order_deliver' | 'order_retry' | 'order_cancel';
+export type NativeWorkspaceWriteKind = 'product_publish' | 'product_update' | 'product_sync' | 'coupon_create' | 'agent_settings_update' | 'product_knowledge_update' | 'product_automation_update' | 'coupon_update' | 'coupon_enable' | 'coupon_disable' | 'coupon_bind' | 'coupon_unbind' | 'coupon_void' | 'coupon_copy' | 'model_settings_update' | 'order_deliver' | 'order_retry' | 'order_cancel' | 'order_refresh' | 'account_login_recovery' | 'message_send' | 'workspace_batch_write';
 export type NativeWorkspaceWriteAction = NativeWorkspaceWriteKind;
 
 export interface NativeCouponCreateInput {
@@ -214,8 +215,8 @@ export async function prepareNativeWorkspaceWrite(input: { store: Store; adminId
 function prepareStructuredCouponCreate(input: { store: Store; adminId: string; accountId: string; operation?: string; parameters?: Record<string, unknown>; attachments?: WorkspaceWriteAttachment[]; now?: Date }): NativeWorkspaceWritePlan {
   const parameters = input.parameters ?? {};
   const label = stringValue(parameters.label ?? parameters.name);
-  const purpose = normalizePurpose(parameters.purpose ?? parameters.type);
-  if (!label || !purpose) throw new Error('WORKSPACE_COUPON_REQUIRED');
+  const purpose = normalizePurpose(parameters.purpose) ?? normalizePurpose(parameters.type);
+  if (!label || !purpose) throw new ServiceError(422, 'VALIDATION_FAILED', 'coupon_create 缺少有效参数：需要 label 和 purpose（仅支持 text、data、api、image）');
   const metadata = normalizeCouponMetadata(parameters, purpose, input.attachments);
   const items = purpose === 'data' ? splitDataContent(metadata.dataContent) : [];
   const configured = purpose === 'api' ? Boolean(metadata.apiConfig?.url) : purpose === 'image' ? Boolean(metadata.imageUrls?.length) : Boolean(metadata.textContent || metadata.dataContent);

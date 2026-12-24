@@ -1386,7 +1386,8 @@ export type WorkspaceActionKind =
   | 'order_cancel'
   | 'order_refresh'
   | 'account_login_recovery'
-  | 'message_send';
+  | 'message_send'
+  | 'workspace_batch_write';
 
 export interface AgentSessionRecord {
   id: string;
