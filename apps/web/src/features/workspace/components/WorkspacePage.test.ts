@@ -436,4 +436,31 @@ describe('Workspace confirmation readability', () => {
     expect(html).not.toContain('未读取当前状态');
     expect(html).not.toContain('按请求更新');
   });
+
+  it('renders batched workspace_batch_write confirmations with ordered item summaries', () => {
+    const run: WorkspaceRunVM = {
+      runId: 'run-batch-1', sessionId: 'session-1', accountId: 'account-1', status: 'waiting_confirmation',
+      instructionSummary: '关联两个商品并开启自动发货', createdAt: '2026-12-25T01:00:00.000Z', updatedAt: '2026-12-25T01:00:01.000Z', steps: [],
+    };
+    const confirmation: WorkspaceConfirmationVM = {
+      confirmationId: 'confirmation-batch-1', runId: run.runId, stepId: 'step-batch-1', accountId: run.accountId,
+      action: 'workspace_batch_write', policyRef: 'workspace.batch_write.confirm',
+      manifest: {
+        action: 'workspace_batch_write',
+        itemCount: 2,
+        displayTitle: '批量变更确认（2 项）',
+        items: [
+          { index: 1, action: 'product_automation_update', title: '商品自动化规则确认', summary: '更新商品 A 自动发货' },
+          { index: 2, action: 'product_automation_update', title: '商品自动化规则确认', summary: '更新商品 B 自动发货' },
+        ],
+      },
+      status: 'active', version: 1, expiresAt: '2026-12-25T01:10:00.000Z', createdAt: '2026-12-25T01:00:01.000Z', updatedAt: '2026-12-25T01:00:01.000Z',
+    };
+    const html = renderToStaticMarkup(createElement(WorkspaceConfirmationCard, { run, accountName: '陈陈cc', confirmation, actionSubmitting: false, onConfirm: vi.fn(), onCancel: vi.fn() }));
+    expect(html).toContain('批量变更确认（2 项）');
+    expect(html).toContain('批量写入');
+    expect(html).toContain('共 2 项受控变更');
+    expect(html).toContain('更新商品 A 自动发货');
+    expect(html).toContain('更新商品 B 自动发货');
+  });
 });

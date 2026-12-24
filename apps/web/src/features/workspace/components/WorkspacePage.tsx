@@ -413,20 +413,34 @@ export function WorkspaceConfirmationCard({ run, accountName, confirmation, acti
   const isCouponCreate = confirmation.action === 'coupon_create';
   const isAgentSettingsUpdate = confirmation.action === 'agent_settings_update';
   const isAutomationUpdate = confirmation.action === 'product_automation_update';
+  const isBatchWrite = confirmation.action === 'workspace_batch_write';
+  const batchItems = isBatchWrite && Array.isArray(manifest.items)
+    ? manifest.items.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+    : [];
   const displayTitle = textValue(manifest.displayTitle);
   const displaySummary = textValue(manifest.displaySummary);
   const productTitle = textValue(manifest.productTitle) ?? inferProductTitleFromInstruction(run.instructionSummary);
   const automationChanges = readAutomationChanges(manifest.automationChanges);
   const automationPreviewReady = !isAutomationUpdate || (Boolean(productTitle) && automationChanges.length > 0);
-  const detailRows = isCouponCreate
+  const detailRows = isBatchWrite
+    ? [
+        ['变更数量', `共 ${batchItems.length || Number(manifest.itemCount ?? 0)} 项受控变更（按顺序执行）`],
+        ...batchItems.map((item, idx) => [
+          `第 ${Number(item.index ?? idx + 1)} 项`,
+          `${textValue(item.title) ?? textValue(item.action) ?? '受控变更'}：${textValue(item.summary) ?? '待确认执行'}`,
+        ]),
+      ]
+    : isCouponCreate
     ? [['卡券名称', String(manifest.label ?? manifest.title ?? '未解析')], ['卡券类型', purposeLabel(String(manifest.purpose ?? ''))], ['内容状态', manifest.configured === true ? '已解析，可创建' : '未配置，确认后仍会校验'], ['正文长度', manifest.contentLength !== undefined ? `${String(manifest.contentLength)} 字符` : '—'], ['数据条数', String(manifest.itemCount ?? 0)], ...(manifest.purpose === 'api' ? [['接口地址', String(manifest.apiUrl ?? '未配置')], ['请求方法', String(manifest.apiMethod ?? 'GET')], ['超时', manifest.apiTimeout !== undefined ? `${String(manifest.apiTimeout)} 秒` : '默认'], ['请求头/参数', `${manifest.apiHeadersConfigured === true ? '已配置' : '未配置'} / ${manifest.apiParamsConfigured === true ? '已配置' : '未配置'}`], ['响应字段', String(manifest.responseField ?? '未配置')]] : []), ...(manifest.purpose === 'image' || (typeof manifest.imageCount === 'number' && manifest.imageCount > 0) ? [['图片配置', `${String(manifest.imageCount ?? 0)} 张`]] : [])]
     : isAgentSettingsUpdate
       ? [['变更字段', Array.isArray(manifest.changedFields) ? manifest.changedFields.map((value) => agentFieldLabel(String(value))).join('、') : '未解析'], ['当前版本', `v${String(manifest.expectedVersion ?? 0)}`]]
       : isAutomationUpdate
         ? [['商品', productTitle ?? '商品标题获取失败'], ['变更规则', automationChanges.length ? automationChanges.map((change) => change.label).join('、') : humanizeRuleFields(manifest.fields)], ['变更内容', automationChanges.length ? automationChanges.map((change) => `${change.label}：${change.before} → ${change.after}`).join('\n') : '未生成可确认的前后状态预览'], ['当前版本', manifest.expectedConfigVersion !== undefined ? `v${String(manifest.expectedConfigVersion)}` : '版本信息获取失败']]
         : buildReadableConfirmationRows(confirmation.action, manifest, displaySummary);
-  const heading = isAutomationUpdate ? '商品自动化规则变更 · 需要管理员确认' : isCouponCreate ? '新建卡券批次' : isAgentSettingsUpdate ? '更新自动回复配置' : (displayTitle ?? '确认写入操作');
-  const description = isAutomationUpdate
+  const heading = isBatchWrite ? (displayTitle ?? `批量变更确认（${batchItems.length || Number(manifest.itemCount ?? 0)} 项）`) : isAutomationUpdate ? '商品自动化规则变更 · 需要管理员确认' : isCouponCreate ? '新建卡券批次' : isAgentSettingsUpdate ? '更新自动回复配置' : (displayTitle ?? '确认写入操作');
+  const description = isBatchWrite
+    ? `确认后将在「${accountName}」下按顺序一次性执行以下 ${batchItems.length || Number(manifest.itemCount ?? 0)} 项受控变更，敏感正文已脱敏。`
+    : isAutomationUpdate
     ? automationPreviewReady ? `${displaySummary ?? `将在 ${accountName} 下更新商品“${productTitle}”的自动化规则`}，确认后立即生效。` : `系统未获取到商品“${productTitle ?? '当前请求中的商品'}”的完整自动化配置，暂不能确认，请重新生成预览。`
     : isCouponCreate
       ? `将在「${accountName}」下创建卡券批次，正文内容已脱敏保护。`
@@ -435,7 +449,7 @@ export function WorkspaceConfirmationCard({ run, accountName, confirmation, acti
         : confirmation.action === 'coupon_update'
           ? `确认后将按以下变更项更新「${accountName}」中的卡券批次，未涉及字段保持不变。`
           : `${humanizeConfirmationSummary(displaySummary) ?? `确认后将在「${accountName}」下执行此写入操作`}。`;
-  const riskLabel = isAutomationUpdate ? '商品规则' : isCouponCreate || confirmation.action.startsWith('coupon_') ? '卡券写入' : isAgentSettingsUpdate ? '配置写入' : '受控写入';
+  const riskLabel = isBatchWrite ? '批量写入' : isAutomationUpdate ? '商品规则' : isCouponCreate || confirmation.action.startsWith('coupon_') ? '卡券写入' : isAgentSettingsUpdate ? '配置写入' : '受控写入';
   const showDiffSection = isAutomationUpdate;
   return <section className="workspace-confirmation-card" data-testid="workspace-confirmation-card">
     <div className="workspace-confirmation-head">

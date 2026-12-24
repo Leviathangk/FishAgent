@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { RunEventRecord, RunRecord, RunStatus, StepRecord, StepStatus, Store } from './domain.js';
 import { findWorkspaceExecutionStep, prepareWorkspaceRunResume, type WorkspaceRuntime } from './workspace.js';
 import { executeNativeWorkspaceRead } from './workspace-native-read.js';
-import { prepareNativeWorkspaceWrite } from './workspace-native-write.js';
+import { prepareNativeWorkspaceWrite, type NativeWorkspaceWritePlan } from './workspace-native-write.js';
 import type { WorkspaceCommandInput, WorkspaceCommandOrchestrator, WorkspaceModelToolResult } from './workspace-commands.js';
 import { persistWorkspaceConfirmation } from './workspace-confirmation.js';
 import { ModelClientService } from './model-client.js';
@@ -909,6 +909,15 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
       }
     }
     if (executionPlan) upsertWorkspacePlanMessage(messages, createWorkspacePlanMessage(executionPlan, cachedReplayableEvidence(replayableResults)));
+    if (autonomousMode && (input.resumeAfterConfirmation || input.resumeFromFailure || priorEvents.length > 0)) {
+      const runtimeContext = buildAutonomousContinuationContext({
+        priorEvents,
+        agentOwnedPlan,
+        completedMutations,
+        redactSecrets: this.options.redactSecrets,
+      });
+      if (runtimeContext) upsertWorkspaceRuntimeContextMessage(messages, runtimeContext);
+    }
     const updateExecutionPlan = async (planUpdate: { toolName: string; succeeded: boolean; waitingConfirmation?: boolean; evidence?: string; reason?: string; facts?: WorkspacePlanFacts }): Promise<boolean> => {
       if (!executionPlan) return false;
       if (!planUpdate.succeeded) {
@@ -961,10 +970,28 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
       const assistantMessageId = `${streamId}:assistant`;
       let assistant = '';
       if (executionPlan) upsertWorkspacePlanMessage(messages, createWorkspacePlanMessage(executionPlan, cachedReplayableEvidence(replayableResults)));
+    if (autonomousMode && (input.resumeAfterConfirmation || input.resumeFromFailure || priorEvents.length > 0)) {
+      const runtimeContext = buildAutonomousContinuationContext({
+        priorEvents,
+        agentOwnedPlan,
+        completedMutations,
+        redactSecrets: this.options.redactSecrets,
+      });
+      if (runtimeContext) upsertWorkspaceRuntimeContextMessage(messages, runtimeContext);
+    }
       const compacted = await compactWorkspaceModelMessagesWithModel(messages, modelClient, false, signal, this.options.maxContextChars ?? 160_000);
       if (compacted.summary) {
         messages.splice(0, messages.length, ...compacted.messages);
         if (executionPlan) upsertWorkspacePlanMessage(messages, createWorkspacePlanMessage(executionPlan, cachedReplayableEvidence(replayableResults)));
+    if (autonomousMode && (input.resumeAfterConfirmation || input.resumeFromFailure || priorEvents.length > 0)) {
+      const runtimeContext = buildAutonomousContinuationContext({
+        priorEvents,
+        agentOwnedPlan,
+        completedMutations,
+        redactSecrets: this.options.redactSecrets,
+      });
+      if (runtimeContext) upsertWorkspaceRuntimeContextMessage(messages, runtimeContext);
+    }
         await this.emit(input.run.id, 'context.compacted', { round: round + 1, status: 'succeeded', method: compacted.method, beforeChars: compacted.beforeChars, afterChars: compacted.afterChars, summary: '已压缩上下文并保留任务目标及关键结果' });
         await this.persistMessage({ adminId: input.adminId, sessionId, runId: input.run.id, messageType: 'reasoning_summary', content: redactSensitiveText(compacted.summary, this.options.redactSecrets), summary: '上下文摘要' });
       }
@@ -1034,6 +1061,40 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
       }
 
       messages.push({ role: 'assistant', content: result.content ?? assistant, toolCalls: calls });
+      const pendingWritePlans: Array<{ plan: NativeWorkspaceWritePlan; mutationFingerprint?: string; toolCallId: string; toolName: string }> = [];
+      const roundWriteFingerprints = new Set<string>();
+      let roundHadToolFailure = false;
+      const prefetchedReadResults = new Map<string, Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }>>();
+      if (!strictPlanExecution && calls.length > 1) {
+        const parallelReadToolNames = new Set([
+          'workspace_analytics',
+          'workspace_platform_read',
+          'workspace_product_search',
+          'pi_skill_list',
+          'pi_skill_catalog',
+          'pi_skill_read',
+          'pi_skill_search',
+        ]);
+        const seenPrefetchKeys = new Set<string>();
+        for (const call of calls) {
+          if (!parallelReadToolNames.has(call.function.name)) continue;
+          try {
+            const parsedArgs = parseModelToolArguments(call.function.arguments);
+            const rKey = replayableToolKey(call.function.name, parsedArgs);
+            if (rKey && (replayableResults.has(rKey) || seenPrefetchKeys.has(rKey))) continue;
+            if (rKey) seenPrefetchKeys.add(rKey);
+            const toolInput: WorkspaceCommandInput = { adminId: input.adminId ?? input.run.requestedBy, accountId: input.run.accountId, instruction: typeof parsedArgs.instruction === 'string' ? parsedArgs.instruction : input.run.instruction, operation: typeof parsedArgs.operation === 'string' ? parsedArgs.operation : undefined, parameters: isRecord(parsedArgs.parameters) ? parsedArgs.parameters : undefined, attachments: input.attachments, requestId: `workspace:${input.run.id}`, traceId: `workspace:${input.run.id}` };
+            const promise = (this.options.skillManager && call.function.name.startsWith('pi_skill_')
+              ? this.options.skillManager.executeModelTool(call.function.name, parsedArgs, toolInput)
+              : commands.executeModelTool(call.function.name, parsedArgs, toolInput))
+              .then((value) => ({ ok: true as const, value }))
+              .catch((error) => ({ ok: false as const, error }));
+            prefetchedReadResults.set(call.id, promise);
+          } catch {
+            // Invalid JSON arguments will be handled sequentially in the main loop.
+          }
+        }
+      }
       for (const call of calls) {
         const progress = workspaceToolProgress(call.function.name);
         await this.emit(input.run.id, 'workspace.execution.summary', {
@@ -1053,6 +1114,7 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
         } catch {
           const failure = { toolName: call.function.name, code: 'INVALID_TOOL_ARGUMENTS', summary: '工具参数不是可解析的 JSON 对象' };
           pendingToolFailure = failure;
+          roundHadToolFailure = true;
           const errorResult = toolFailureResult(failure);
           await this.emit(input.run.id, 'tool.result', { streamId, toolCallId: call.id, toolName: call.function.name, summary: failure.summary, status: 'failed', result: errorResult, completedAt: new Date().toISOString() });
           await this.emit(input.run.id, 'workspace.execution.summary', { streamId, messageType: 'reasoning_summary', summary: '工具参数错误', content: failure.summary, status: 'failed' });
@@ -1116,21 +1178,32 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
         }
         try {
           const toolInput: WorkspaceCommandInput = { adminId: input.adminId ?? input.run.requestedBy, accountId: input.run.accountId, instruction: typeof args.instruction === 'string' ? args.instruction : input.run.instruction, operation: typeof args.operation === 'string' ? args.operation : undefined, parameters: isRecord(args.parameters) ? args.parameters : undefined, attachments: input.attachments, requestId: `workspace:${input.run.id}`, traceId: `workspace:${input.run.id}` };
-          const rawResult: unknown = completedMutation
-            ? {
-                kind: 'read' as const,
-                title: '写操作幂等复用',
-                summary: `该变更在本任务中已确认完成（幂等跳过重复写入）：${completedMutation.summary}`,
-                content: `该写操作（${completedMutation.action}）已在本任务中确认并执行成功，本次幂等复用已有结果，不会重复执行。`,
-                data: { ...completedMutation.data, idempotentReused: true, action: completedMutation.action },
-              }
-            : reused ? replayableResults.get(replayKey!) : this.options.skillManager && call.function.name.startsWith('pi_skill_')
-            ? await this.options.skillManager.executeModelTool(call.function.name, args, toolInput)
-            : await commands.executeModelTool(call.function.name, args, toolInput);
+          const prefetched = prefetchedReadResults.get(call.id);
+          let rawResult: unknown;
+          if (completedMutation) {
+            rawResult = {
+              kind: 'read' as const,
+              title: '写操作幂等复用',
+              summary: `该变更在本任务中已确认完成（幂等跳过重复写入）：${completedMutation.summary}`,
+              content: `该写操作（${completedMutation.action}）已在本任务中确认并执行成功，本次幂等复用已有结果，不会重复执行。`,
+              data: { ...completedMutation.data, idempotentReused: true, action: completedMutation.action },
+            };
+          } else if (reused) {
+            rawResult = replayableResults.get(replayKey!);
+          } else if (prefetched) {
+            const settled = await prefetched;
+            if (!settled.ok) throw settled.error;
+            rawResult = settled.value;
+          } else {
+            rawResult = this.options.skillManager && call.function.name.startsWith('pi_skill_')
+              ? await this.options.skillManager.executeModelTool(call.function.name, args, toolInput)
+              : await commands.executeModelTool(call.function.name, args, toolInput);
+          }
           if (this.stopped || signal.aborted) return;
           const normalized = normalizeModelToolResult(rawResult, call.function.name);
           if (!normalized.ok) {
             pendingToolFailure = { toolName: call.function.name, ...normalized.failure };
+            roundHadToolFailure = true;
             const errorResult = toolFailureResult(pendingToolFailure);
             await this.emit(input.run.id, 'tool.result', { streamId, toolCallId: call.id, toolName: call.function.name, summary: pendingToolFailure.summary, status: 'failed', result: errorResult, completedAt: new Date().toISOString() });
             await this.emit(input.run.id, 'workspace.execution.summary', { streamId, messageType: 'reasoning_summary', summary: '工具返回错误', content: pendingToolFailure.summary, status: 'failed' });
@@ -1171,6 +1244,7 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
           const failure = toSafeFailure(error);
           const errorResult = toolFailureResult(failure);
           pendingToolFailure = { toolName: call.function.name, ...failure };
+          roundHadToolFailure = true;
           await this.emit(input.run.id, 'tool.result', { streamId, toolCallId: call.id, toolName: call.function.name, summary: pendingToolFailure.summary, status: 'failed', result: errorResult, completedAt: new Date().toISOString() });
           await this.emit(input.run.id, 'workspace.execution.summary', { streamId, messageType: 'reasoning_summary', summary: '工具调用失败', content: pendingToolFailure.summary, status: 'failed' });
           messages.push({ role: 'tool', name: call.function.name, toolCallId: call.id, content: JSON.stringify(errorResult) });
@@ -1222,7 +1296,7 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
         await this.emit(input.run.id, 'tool.result', { streamId, toolCallId: call.id, toolName: call.function.name, args, title: result.title, summary: result.summary, status: 'succeeded', reused, result: redacted, completedAt: new Date().toISOString() });
         await this.emit(input.run.id, 'workspace.execution.summary', { streamId, messageType: 'reasoning_summary', summary: result.title, content: result.summary, status: 'succeeded' });
         if (result.kind !== 'write_plan' && !reused) await this.persistMessage({ adminId: input.adminId, sessionId, runId: input.run.id, messageType: 'tool_event', content: JSON.stringify(redacted), summary: result.summary });
-        messages.push({ role: 'tool', name: call.function.name, toolCallId: call.id, content: JSON.stringify(modelResult) });
+        messages.push({ role: 'tool', name: call.function.name, toolCallId: call.id, content: serializeToolResultForModel(call.function.name, modelResult) });
         // A replayed read is still a successful execution of the current plan
         // step. Advance the durable plan even when the underlying tool call is
         // served from the run cache after reconnect/compaction.
@@ -1241,17 +1315,76 @@ export class PiRuntimeAdapter implements WorkspaceRuntime {
           break;
         }
         if (result.kind === 'write_plan' && result.plan) {
+          if (mutationFingerprint && roundWriteFingerprints.has(mutationFingerprint)) {
+            const dedupAck = {
+              ok: true,
+              kind: 'read' as const,
+              title: '同轮重复写入已去重',
+              summary: `同轮已包含相同变更（${result.plan.summary}），已自动去重`,
+              content: `同轮已生成相同的受控写入计划，本次重复调用已自动去重，不会重复执行。`,
+              data: { deduplicatedInRound: true, action: result.plan.action },
+            };
+            messages[messages.length - 1] = { role: 'tool', name: call.function.name, toolCallId: call.id, content: JSON.stringify(dedupAck) };
+            continue;
+          }
           if (mutationFingerprint) {
+            roundWriteFingerprints.add(mutationFingerprint);
             result.plan.manifest = { ...result.plan.manifest, mutationFingerprint };
           }
-          const confirmation = await persistWorkspaceConfirmation({ store: this.store, adminId: input.adminId ?? input.run.requestedBy, sessionId, run: input.run, step, plan: result.plan });
-          await this.transitionStep(step, 'waiting_confirmation', { outputSummary: result.plan.summary });
-          await this.transitionRun(input.run, 'waiting_confirmation', { resultSummary: result.plan.summary });
-          await this.emit(input.run.id, 'workspace.confirmation.created', { status: 'active', confirmationId: confirmation.id, action: confirmation.action, policyRef: confirmation.policyRef, manifest: confirmation.manifest, expiresAt: confirmation.expiresAt, ...(mutationFingerprint ? { mutationFingerprint } : {}) });
-          waitingConfirmation = true;
-          break;
+          if (strictPlanExecution) {
+            const confirmation = await persistWorkspaceConfirmation({ store: this.store, adminId: input.adminId ?? input.run.requestedBy, sessionId, run: input.run, step, plan: result.plan });
+            await this.transitionStep(step, 'waiting_confirmation', { outputSummary: result.plan.summary });
+            await this.transitionRun(input.run, 'waiting_confirmation', { resultSummary: result.plan.summary });
+            await this.emit(input.run.id, 'workspace.confirmation.created', { status: 'active', confirmationId: confirmation.id, action: confirmation.action, policyRef: confirmation.policyRef, manifest: confirmation.manifest, expiresAt: confirmation.expiresAt, ...(mutationFingerprint ? { mutationFingerprint } : {}) });
+            waitingConfirmation = true;
+            break;
+          }
+          pendingWritePlans.push({ plan: result.plan, mutationFingerprint, toolCallId: call.id, toolName: call.function.name });
+          continue;
         }
         if (pendingUserAction) break;
+      }
+      if (!waitingConfirmation && !pendingUserAction && !roundHadToolFailure && pendingWritePlans.length > 0) {
+        let planToPersist: NativeWorkspaceWritePlan;
+        let persistedFingerprint: string | undefined;
+        if (pendingWritePlans.length === 1) {
+          planToPersist = pendingWritePlans[0]!.plan;
+          persistedFingerprint = pendingWritePlans[0]!.mutationFingerprint;
+        } else {
+          const hasAsyncPublish = pendingWritePlans.some((entry) => entry.plan.action === 'product_publish');
+          const agentSettingsCount = pendingWritePlans.filter((entry) => entry.plan.action === 'agent_settings_update').length;
+          if (hasAsyncPublish || agentSettingsCount > 1) {
+            planToPersist = pendingWritePlans[0]!.plan;
+            persistedFingerprint = pendingWritePlans[0]!.mutationFingerprint;
+            for (const deferred of pendingWritePlans.slice(1)) {
+              const idx = messages.findIndex((m) => m.role === 'tool' && m.toolCallId === deferred.toolCallId);
+              if (idx >= 0) {
+                messages[idx] = {
+                  role: 'tool',
+                  name: deferred.toolName,
+                  toolCallId: deferred.toolCallId,
+                  content: JSON.stringify({
+                    ok: true,
+                    kind: 'read',
+                    title: '写入计划已顺延',
+                    summary: '同轮包含不可合并动作，当前仅先确认第一项，本项待首项完成后再发起',
+                    content: `由于同轮包含不可同步合并的动作，当前已先提交第一项确认；本项（${deferred.plan.summary}）暂未入卡，请等待首项确认完成后再继续。`,
+                    data: { deferred: true, action: deferred.plan.action },
+                  }),
+                };
+              }
+            }
+          } else {
+            const batchPlan = buildBatchWritePlan(input.run.accountId, pendingWritePlans);
+            planToPersist = batchPlan.plan;
+            persistedFingerprint = batchPlan.mutationFingerprint;
+          }
+        }
+        const confirmation = await persistWorkspaceConfirmation({ store: this.store, adminId: input.adminId ?? input.run.requestedBy, sessionId, run: input.run, step, plan: planToPersist });
+        await this.transitionStep(step, 'waiting_confirmation', { outputSummary: planToPersist.summary });
+        await this.transitionRun(input.run, 'waiting_confirmation', { resultSummary: planToPersist.summary });
+        await this.emit(input.run.id, 'workspace.confirmation.created', { status: 'active', confirmationId: confirmation.id, action: confirmation.action, policyRef: confirmation.policyRef, manifest: confirmation.manifest, expiresAt: confirmation.expiresAt, ...(persistedFingerprint ? { mutationFingerprint: persistedFingerprint } : {}) });
+        waitingConfirmation = true;
       }
       await this.emit(input.run.id, 'stream.round.completed', { streamId, round: round + 1, toolCallCount: calls.length, status: waitingConfirmation ? 'waiting_confirmation' : pendingUserAction ? 'pending_user_action' : 'tool_completed' });
       if (waitingConfirmation) break;
@@ -2138,6 +2271,12 @@ function clearReplayableReads(results: Map<string, WorkspaceModelToolResult>, pr
   }
 }
 
+function clearPlatformReplayableReads(results: Map<string, WorkspaceModelToolResult>): void {
+  for (const key of results.keys()) {
+    if (!key.startsWith('pi_skill_') && isReadReplayKey(key)) results.delete(key);
+  }
+}
+
 function upsertWorkspacePlanMessage(messages: ModelMessage[], content: string): void {
   const existingIndex = messages.findIndex((message) => message.role === 'system' && typeof message.content === 'string' && message.content.startsWith('[WORKSPACE_PLAN]'));
   if (existingIndex >= 0) {
@@ -2146,6 +2285,163 @@ function upsertWorkspacePlanMessage(messages: ModelMessage[], content: string): 
   }
   const firstNonSystem = messages.findIndex((message) => message.role !== 'system');
   messages.splice(firstNonSystem < 0 ? messages.length : firstNonSystem, 0, { role: 'system', content });
+}
+
+function upsertWorkspaceRuntimeContextMessage(messages: ModelMessage[], content: string): void {
+  const existingIndex = messages.findIndex((message) => message.role === 'system' && typeof message.content === 'string' && message.content.startsWith('[WORKSPACE_RUNTIME_CONTEXT]'));
+  if (existingIndex >= 0) {
+    messages[existingIndex] = { role: 'system', content };
+    return;
+  }
+  const firstNonSystem = messages.findIndex((message) => message.role !== 'system');
+  messages.splice(firstNonSystem < 0 ? messages.length : firstNonSystem, 0, { role: 'system', content });
+}
+
+function buildBatchWritePlan(
+  accountId: string,
+  entries: Array<{ plan: NativeWorkspaceWritePlan; mutationFingerprint?: string }>,
+): { plan: NativeWorkspaceWritePlan; mutationFingerprint: string } {
+  const earliestExpiry = entries.reduce((min, entry) => (entry.plan.expiresAt < min ? entry.plan.expiresAt : min), entries[0]!.plan.expiresAt);
+  const manifestItems = entries.map((entry, idx) => ({
+    index: idx + 1,
+    action: entry.plan.action,
+    title: entry.plan.title,
+    summary: entry.plan.summary,
+    manifest: entry.plan.manifest,
+    ...(entry.mutationFingerprint ? { mutationFingerprint: entry.mutationFingerprint } : {}),
+  }));
+  const executionItems = entries.map((entry) => ({
+    action: entry.plan.action,
+    policyRef: entry.plan.policyRef,
+    title: entry.plan.title,
+    summary: entry.plan.summary,
+    manifest: entry.plan.manifest,
+    executionPlan: entry.plan.executionPlan,
+    ...(entry.mutationFingerprint ? { mutationFingerprint: entry.mutationFingerprint } : {}),
+  }));
+  const fingerprintInput = entries.map((entry) => entry.mutationFingerprint ?? `${entry.plan.action}:${entry.plan.summary}`);
+  const mutationFingerprint = createHash('sha256').update(JSON.stringify(canonicalJson({ accountId, action: 'workspace_batch_write', items: fingerprintInput }))).digest('hex');
+  const displaySummary = `准备批量执行 ${entries.length} 项受控变更：\n${entries.map((entry, idx) => `${idx + 1}. ${entry.plan.summary}`).join('\n')}`;
+  const manifest: Record<string, unknown> = {
+    action: 'workspace_batch_write',
+    accountId,
+    itemCount: entries.length,
+    displayTitle: `批量变更确认（${entries.length} 项）`,
+    displaySummary,
+    items: manifestItems,
+    mutationFingerprint,
+    requiresLocalExecution: true,
+    redacted: true,
+  };
+  return {
+    mutationFingerprint,
+    plan: {
+      kind: 'workspace_batch_write',
+      action: 'workspace_batch_write',
+      policyRef: 'workspace.batch_write.confirm',
+      title: `批量变更确认（${entries.length} 项）`,
+      summary: `准备批量执行 ${entries.length} 项受控变更`,
+      content: `${displaySummary}\n确认后将按顺序执行上述变更并写入审计。`,
+      expiresAt: earliestExpiry,
+      manifest,
+      executionPlan: {
+        action: 'workspace_batch_write',
+        accountId,
+        items: executionItems,
+      },
+    },
+  };
+}
+
+function summarizeCompactData(value: unknown, maxChars = 280): string {
+  if (value === undefined || value === null) return '';
+  try {
+    const serialized = JSON.stringify(value);
+    if (!serialized || serialized === '{}' || serialized === '[]') return '';
+    return serialized.length <= maxChars ? serialized : `${serialized.slice(0, maxChars)}…`;
+  } catch {
+    return '';
+  }
+}
+
+function serializeToolResultForModel(toolName: string, modelResult: Record<string, unknown>): string {
+  if (modelResult.ok !== true || modelResult.kind === 'write_plan') return JSON.stringify(modelResult);
+  const content = typeof modelResult.content === 'string' ? modelResult.content : '';
+  const data = isRecord(modelResult.data) ? modelResult.data : undefined;
+  if (!data) return JSON.stringify(modelResult);
+
+  // For skill catalog, `content` already contains the bounded overview, command signatures, and document index.
+  // Stripping duplicate `documents`/`capabilities`/`commands` arrays from `data` avoids paying 2x tokens on the wire.
+  if (toolName === 'pi_skill_catalog' && content.length > 0) {
+    const compactData: Record<string, unknown> = {
+      skillId: data.skillId,
+      name: data.name,
+      version: data.version,
+      installed: data.installed,
+      authorized: data.authorized,
+    };
+    return JSON.stringify({ ...modelResult, data: compactData });
+  }
+
+  // For structured platform/analytics reads, `data` carries the exact machine-readable payload;
+  // omit long human-formatted `content` when it duplicates `data`.
+  if ((toolName === 'workspace_platform_read' || toolName === 'workspace_analytics' || toolName === 'workspace_product_search') && content.length > 300) {
+    const { content: _omitted, ...rest } = modelResult;
+    return JSON.stringify(rest);
+  }
+
+  // For skill execution, when structured `data.parsed` is present, avoid duplicating a large raw JSON `content`.
+  if (toolName === 'pi_skill_exec' && isRecord(data.parsed) && content.length > 500) {
+    const { content: _omitted, ...rest } = modelResult;
+    return JSON.stringify(rest);
+  }
+
+  return JSON.stringify(modelResult);
+}
+
+function buildAutonomousContinuationContext(input: {
+  priorEvents: RunEventRecord[];
+  agentOwnedPlan?: WorkspaceExecutionPlan;
+  completedMutations: Map<string, { action: string; summary: string; data: Record<string, unknown> }>;
+  redactSecrets?: string[];
+}): string | undefined {
+  const lines: string[] = [];
+  if (input.agentOwnedPlan) {
+    lines.push(`当前计划目标：${input.agentOwnedPlan.goal}`);
+    for (const step of input.agentOwnedPlan.steps) {
+      lines.push(`- [${step.status}] ${step.id}: ${step.goal}${step.evidence ? `（${step.evidence.slice(0, 120)}）` : ''}`);
+    }
+  }
+  if (input.completedMutations.size > 0) {
+    lines.push('本任务已完成并落库校验的写操作（禁止重复发起，且无需重复回读确认）：');
+    for (const item of [...input.completedMutations.values()].slice(-8)) {
+      const compactData = summarizeCompactData(item.data, 220);
+      lines.push(`- ${item.action}：${item.summary}${compactData ? ` | 结果：${compactData}` : ''}`);
+    }
+  }
+  const toolEvidences: string[] = [];
+  for (const event of input.priorEvents) {
+    if (event.eventType !== 'tool.result') continue;
+    const payload = event.payload;
+    if (payload.status !== 'succeeded' || typeof payload.toolName !== 'string') continue;
+    if (payload.toolName === 'workspace_plan' || payload.toolName === 'workspace_prepare_write') continue;
+    const rawResult = isRecord(payload.result) ? payload.result : undefined;
+    if (!rawResult || rawResult.kind === 'write_plan') continue;
+    const title = typeof rawResult.title === 'string' ? rawResult.title : payload.toolName;
+    const summary = typeof rawResult.summary === 'string' ? rawResult.summary : '';
+    const dataSummary = summarizeCompactData(rawResult.data, 800);
+    const contentSnippet = typeof rawResult.content === 'string' ? rawResult.content.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+    const entry = `[${payload.toolName}] ${title}${summary ? `：${summary}` : ''}${dataSummary ? ` | data=${dataSummary}` : contentSnippet ? ` | ${contentSnippet}` : ''}`;
+    toolEvidences.push(entry);
+  }
+  if (toolEvidences.length > 0) {
+    lines.push('本任务先前已获取的真实工具证据（请直接复用，避免无意义重复查询）：');
+    for (const entry of [...new Set(toolEvidences)].slice(-10)) {
+      lines.push(`- ${entry}`);
+    }
+  }
+  if (lines.length === 0) return undefined;
+  return redactSensitiveText(`[WORKSPACE_RUNTIME_CONTEXT]\n${lines.join('\n')}`, input.redactSecrets);
 }
 
 function cachedReplayableEvidence(results: Map<string, WorkspaceModelToolResult>): string[] {
@@ -2249,6 +2545,15 @@ function restoreCompletedMutations(events: RunEventRecord[]): Map<string, { acti
         const data = isRecord(payload.result) ? payload.result : { ...payload };
         completed.set(fp, { action, summary, data });
       }
+      if (Array.isArray(payload.items)) {
+        for (const item of payload.items) {
+          if (!isRecord(item) || typeof item.mutationFingerprint !== 'string') continue;
+          const itemAction = typeof item.action === 'string' ? item.action : 'write';
+          const itemSummary = typeof item.summary === 'string' ? item.summary : `${itemAction} 已完成`;
+          const itemData = isRecord(item.result) ? item.result : isRecord(item.data) ? item.data : { ...item };
+          completed.set(item.mutationFingerprint, { action: itemAction, summary: itemSummary, data: itemData });
+        }
+      }
       latestCreatedFingerprint = undefined;
     }
   }
@@ -2260,7 +2565,7 @@ function completedReplayableResults(events: RunEventRecord[]): Map<string, Works
   const results = new Map<string, WorkspaceModelToolResult>();
   for (const event of events) {
     const payload = event.payload;
-    if ((event.eventType === 'workspace.command.completed' || event.eventType === 'workspace.coupon.created') && payload.status === 'succeeded') clearReplayableReads(results);
+    if ((event.eventType === 'workspace.command.completed' || event.eventType === 'workspace.coupon.created' || event.eventType === 'workspace.agent_settings.updated') && payload.status === 'succeeded') clearPlatformReplayableReads(results);
     if (event.eventType === 'tool.call.started' && typeof payload.toolName === 'string' && typeof payload.toolCallId === 'string') {
       try {
         const knownRead = payload.toolName === 'workspace_analytics' || payload.toolName === 'workspace_platform_read' || payload.toolName === 'workspace_read' || payload.toolName === 'workspace_product_search' || payload.toolName === 'pi_skill_list' || payload.toolName === 'pi_skill_catalog' || payload.toolName === 'pi_skill_read' || payload.toolName === 'pi_skill_search';
