@@ -2431,7 +2431,7 @@ function buildAutonomousContinuationContext(input: {
       lines.push(`- ${item.action}：${item.summary}${compactData ? ` | 结果：${compactData}` : ''}`);
     }
   }
-  const toolEvidences: string[] = [];
+  const toolEvidenceMap = new Map<string, string>();
   for (const event of input.priorEvents) {
     if (event.eventType !== 'tool.result') continue;
     const payload = event.payload;
@@ -2443,12 +2443,15 @@ function buildAutonomousContinuationContext(input: {
     const summary = typeof rawResult.summary === 'string' ? rawResult.summary : '';
     const dataSummary = summarizeCompactData(rawResult.data, 800);
     const contentSnippet = typeof rawResult.content === 'string' ? rawResult.content.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+    const argKey = isRecord(payload.args) ? summarizeCompactData(canonicalJson(payload.args), 160) : '';
+    const dedupKey = `${payload.toolName}:${title}:${argKey}`;
     const entry = `[${payload.toolName}] ${title}${summary ? `：${summary}` : ''}${dataSummary ? ` | data=${dataSummary}` : contentSnippet ? ` | ${contentSnippet}` : ''}`;
-    toolEvidences.push(entry);
+    toolEvidenceMap.delete(dedupKey);
+    toolEvidenceMap.set(dedupKey, entry);
   }
-  if (toolEvidences.length > 0) {
+  if (toolEvidenceMap.size > 0) {
     lines.push('本任务先前已获取的真实工具证据（请直接复用，避免无意义重复查询）：');
-    for (const entry of [...new Set(toolEvidences)].slice(-10)) {
+    for (const entry of [...toolEvidenceMap.values()].slice(-14)) {
       lines.push(`- ${entry}`);
     }
   }
