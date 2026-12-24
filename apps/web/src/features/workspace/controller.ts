@@ -79,6 +79,7 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
   const sessionSyncRequestRef = useRef(0);
   const sessionSyncInFlightRef = useRef(false);
   const actionInFlightRef = useRef(false);
+  const pendingRunSubmissionRef = useRef<{ key: string; clientRunRef: string } | null>(null);
   const activeSessionIdRef = useRef<string | undefined>(undefined);
   const reconnectOnHydrateRunRef = useRef<string | undefined>(undefined);
   const sessionStorageKey = options.accountId ? `workspace:active-session:${options.accountId}` : undefined;
@@ -367,6 +368,12 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
   const startRun = useCallback(async (instruction: string, sessionIdOverride?: string, attachments?: WorkspaceAttachmentPayload[]) => {
     const sessionId = sessionIdOverride ?? state.activeSessionId;
     if (!options.accountId || !sessionId) throw new Error('WORKSPACE_SESSION_REQUIRED');
+    // Layer 1 idempotency: reuse a stable clientRunRef for identical in-flight or retried submissions.
+    const submissionKey = `${options.accountId}:${sessionId}:${instruction.trim()}:${attachments?.map((a) => `${a.name}:${a.size}`).join(',') ?? ''}`;
+    const clientRunRef = pendingRunSubmissionRef.current?.key === submissionKey
+      ? pendingRunSubmissionRef.current.clientRunRef
+      : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    pendingRunSubmissionRef.current = { key: submissionKey, clientRunRef };
     runRefreshRequestRef.current += 1;
     setState((previous) => ({ ...previous, submitting: true, error: null }));
     try {
@@ -374,7 +381,8 @@ export function useWorkspaceController(options: { api?: WorkspaceApi; accountId?
       // This keeps earlier turns visible even if the local message state was
       // refreshed while the previous run was completing.
       const persistedMessagesPromise = api.listMessages(sessionId, 500).catch(() => undefined);
-      const run = await api.startRun({ accountId: options.accountId, sessionId, instruction, ...(attachments?.length ? { attachments } : {}), clientRunRef: `web-${Date.now()}-${Math.random().toString(16).slice(2)}` });
+      const run = await api.startRun({ accountId: options.accountId, sessionId, instruction, ...(attachments?.length ? { attachments } : {}), clientRunRef });
+      pendingRunSubmissionRef.current = null;
       const persistedMessages = await persistedMessagesPromise;
       runRef.current = run;
       eventCursorRef.current = 0;

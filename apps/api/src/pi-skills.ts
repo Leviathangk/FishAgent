@@ -111,13 +111,6 @@ export interface PiSkillLoginResult {
   reusedAuthorization?: boolean;
 }
 
-export interface PiSkillInstructionResult {
-  title: string;
-  summary: string;
-  content: string;
-  data: Record<string, unknown>;
-}
-
 interface PiSkillCatalogCapability {
   title: string;
   level: number;
@@ -487,7 +480,7 @@ export class PiSkillManager {
           description: 'Install a Pi skill from a direct HTTP(S), GitHub repository, or local archive source. Use only when the user explicitly requests installation.',
           parameters: {
             type: 'object', additionalProperties: false,
-            properties: { source: { type: 'string', description: 'HTTP(S), GitHub repository URL, file:// URL, or local archive path.' }, expectedSha256: { type: 'string' } },
+            properties: { source: { type: 'string', description: 'HTTP(S), GitHub repository URL, file:// URL, or local archive path.' }, expectedSha256: { type: 'string', description: 'Optional SHA-256 hex digest; omit when the user did not provide one.' } },
             required: ['source'],
           },
           plan: piSkillInstallPlan,
@@ -722,50 +715,6 @@ export class PiSkillManager {
       };
     }
     throw new PiSkillError('SKILL_TOOL_UNKNOWN', `unknown Pi Skill tool: ${name}`);
-  }
-
-  async handleInstruction(input: { adminId: string; instruction: string }): Promise<PiSkillInstructionResult | undefined> {
-    if (!(await this.canUseHostSkills(input.adminId))) return undefined;
-    const normalized = input.instruction.replace(/\s+/g, ' ').trim();
-    const urlMatch = normalized.match(/(?:https?:\/\/|file:\/\/)[^\s)\]}>]+|(?:[A-Za-z]:[\\/]|\/)[^\s)\]}>]+/i);
-    const source = urlMatch?.[0].replace(/[),\]}>，。！？；：]+$/g, '');
-    const tokenMatch = normalized.match(/(?:\u6388\u6743\u7801|\u6388\u6743\s*token|token|code|\u6388\u6743[^A-Za-z0-9]{0,12})\s*[:：]?\s*([A-Za-z0-9._-]{8,})/i)
-      ?? normalized.match(/\b(CAC-[A-Za-z0-9_-]{8,})\b/i);
-    const loginIntent = /(?:\u6388\u6743|\u7ed1\u5b9a|\u767b\u5f55|\u626b\u7801|authorize|login|sign\s*in)/i.test(normalized);
-    const requestedSkill = extractSkillId(normalized);
-    const installIntent = (/(?:\u5b89\u88c5|\u4e0b\u8f7d|\u6dfb\u52a0|install)/i.test(normalized) || /\bskill\b/i.test(normalized)) && Boolean(source);
-    if (installIntent) {
-      const item = await this.install({ adminId: input.adminId, source: source! });
-      const authResult = tokenMatch?.[1] ? await this.login({ adminId: input.adminId, skillId: item.id, token: tokenMatch[1], sessionInput: normalized }) : undefined;
-      const completed = authResult?.status === 'succeeded' || authResult?.status === 'already_authorized';
-      return {
-        title: 'Pi Skill install',
-        summary: completed ? `${item.name} installed and authorized` : authResult?.status === 'pending_user_action' ? `${item.name} installed; login needs user action` : `${item.name} installed; authorization pending`,
-        content: completed
-          ? `Installed and \u6388\u6743 ${item.name} (${item.id}). The Skill is ready to use in Workspace.`
-          : authResult?.status === 'pending_user_action'
-            ? `Installed ${item.name} (${item.id}). ${authResult.prompt || '请完成登录后把授权码粘贴回当前对话。'}`
-            : `Installed ${item.name} (${item.id}). Provide the Skill \u6388\u6743 token or ask me to start browser login before using account-scoped commands.`,
-        data: { item: publicSkillInfo(item), authorized: completed, loginStatus: authResult?.status, authUrl: authResult?.authUrl },
-      };
-    }
-    if (loginIntent || Boolean(tokenMatch?.[1])) {
-      const skills = await this.list(input.adminId);
-      const candidate = (requestedSkill && skills.find((item) => matchesSkillIdentifier(item, requestedSkill)))
-        ?? skills.find((item) => /quark|夸克/i.test(item.name) || /quark|夸克/i.test(item.id))
-        ?? (skills.length === 1 ? skills[0] : undefined)
-        ?? (tokenMatch?.[1] ? skills.find((item) => !item.authorized) : undefined);
-      if (!candidate) return undefined;
-      const result = await this.login({ adminId: input.adminId, skillId: candidate.id, token: tokenMatch?.[1], sessionInput: normalized });
-      const secretList = tokenMatch?.[1] ? [tokenMatch[1]] : [];
-      const content = result.status === 'pending_user_action'
-        ? sanitizeSkillOutput(result.prompt || '请在浏览器中完成登录；完成后把授权码粘贴回当前对话。', secretList)
-        : result.status === 'succeeded' || result.status === 'already_authorized'
-          ? `${candidate.name} is authorized.`
-          : sanitizeSkillOutput(result.prompt || result.stderr || result.stdout || `${candidate.name} login failed.`, secretList);
-      return { title: 'Pi Skill login', summary: result.status === 'succeeded' || result.status === 'already_authorized' ? `${candidate.name} login complete` : result.status === 'pending_user_action' ? `${candidate.name} login needs user action` : `${candidate.name} login failed`, content, data: { skillId: candidate.id, code: result.code, status: result.status, userActionRequired: result.userActionRequired ?? false, authUrl: result.authUrl } };
-    }
-    return undefined;
   }
 
   redactInput(value: string): string {
@@ -1257,13 +1206,6 @@ function looksLikeLoginPrompt(value: string): boolean {
 function extractAuthUrl(value: string): string | undefined {
   const matches = value.match(/https?:\/\/[^\s"'<>]+/gi) ?? [];
   return matches.find((url) => /oauth|auth|login|authorize|quark|pan\./i.test(url));
-}
-
-function extractSkillId(value: string): string | undefined {
-  const explicit = value.match(/(?:skill(?:\s*(?:id|name))?|技能(?:\s*(?:id|名称))?)\s*[:：]?\s*([A-Za-z0-9._-]{2,80})/i);
-  if (explicit?.[1]) return explicit[1];
-  const named = value.match(/(?:夸克网盘|夸克|quark(?:clouddrive)?)/i);
-  return named?.[0];
 }
 
 function normalizeStatePaths(paths?: string[]): string[] {

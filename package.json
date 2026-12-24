@@ -39,6 +39,7 @@
     "verify:agent-dynamics": "npm run typecheck:api && npm run typecheck:web && npm --workspace apps/web run test -- --run && npm --workspace apps/api run test:auto-reply:unit && npm --workspace apps/api run test:agent-dynamics:postgres && npm --workspace apps/web run build && npm --workspace apps/web run test:e2e:chrome:agent-dynamics && git diff --check",
     "typecheck": "npm run typecheck:api && npm run typecheck:web",
     "test:workspace-plan-io": "npm --workspace apps/api run test:workspace-plan-io",
+    "test:workspace-no-hardcoding": "npm --workspace apps/api run test:workspace-no-hardcoding",
     "typecheck:api": "npm --workspace apps/api exec tsc -- --noEmit",
     "typecheck:web": "npm --workspace apps/web run typecheck",
     "start:api": "npm --workspace apps/api run start",
